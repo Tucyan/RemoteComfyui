@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import ipaddress
+import socket
+import time
+
 from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -29,7 +33,7 @@ class PathPayload(BaseModel):
     path: str
 
 
-def register_admin_routes(app, service: LibraryService, pairing_factory=None) -> None:
+def register_admin_routes(app, service: LibraryService, pairing_factory=None, *, public_port: int = 3000) -> None:
     router = APIRouter(prefix="/admin/api")
     pairing: PairingService | None = None
 
@@ -51,7 +55,15 @@ def register_admin_routes(app, service: LibraryService, pairing_factory=None) ->
     @router.post("/pairing-code")
     async def pairing_code(request: Request):
         require_csrf(request)
-        return {"code": get_pairing().create_pairing_code()}
+        svc = get_pairing()
+        now = time.time()
+        code = svc.create_pairing_code(now=now)
+        return {"code": code, "ttl_seconds": svc.pairing_ttl, "expires_at": now + svc.pairing_ttl}
+
+    @router.get("/network")
+    async def network_info():
+        ips = _lan_ipv4_addresses()
+        return {"public_port": public_port, "urls": [f"http://{ip}:{public_port}" for ip in ips]}
 
     @router.get("/devices")
     async def devices():
@@ -174,3 +186,35 @@ def _invalid_config() -> HTTPException:
 
 def _service_unavailable() -> HTTPException:
     return HTTPException(status_code=503, detail="library storage/provider unavailable")
+
+
+def _lan_ipv4_addresses() -> list[str]:
+    ordered: list[str] = []
+    seen: set[str] = set()
+
+    def add_candidate(raw: str) -> None:
+        try:
+            addr = ipaddress.IPv4Address(raw)
+        except ValueError:
+            return
+        if addr.is_loopback or addr.is_link_local or addr.is_unspecified or addr.is_multicast:
+            return
+        text = str(addr)
+        if text not in seen:
+            seen.add(text)
+            ordered.append(text)
+
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.connect(("10.255.255.255", 1))
+            add_candidate(probe.getsockname()[0])
+    except OSError:
+        pass
+
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            add_candidate(info[4][0])
+    except OSError:
+        pass
+
+    return ordered

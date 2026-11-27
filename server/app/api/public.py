@@ -14,7 +14,7 @@ from typing import Literal
 
 from fastapi import APIRouter, File, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import Response
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from PIL import Image, ImageOps, UnidentifiedImageError
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -148,8 +148,6 @@ def register_public_routes(app, settings: Settings, pairing: PairingService, job
         device(request)
         if not files or len(files) > 10:
             raise HTTPException(status_code=422, detail="one to ten images are allowed")
-        upload_dir = Path(settings.data_dir) / "uploads"
-        upload_dir.mkdir(parents=True, exist_ok=True)
         results = []
         for upload in files:
             content_type = (upload.content_type or "").lower()
@@ -160,14 +158,18 @@ def register_public_routes(app, settings: Settings, pairing: PairingService, job
             if not content or len(content) > settings.max_upload_size_bytes:
                 raise HTTPException(status_code=413, detail="image exceeds upload limit")
             try:
-                width, height = _image_dimensions(content)
+                asset = await run_in_threadpool(
+                    _save_upload_asset,
+                    settings,
+                    jobs,
+                    filename=Path(upload.filename or "image").name,
+                    suffix=suffix,
+                    content_type=content_type,
+                    content=content,
+                )
             except ValueError as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
-            asset_id = "asset_" + secrets.token_urlsafe(12)
-            path = upload_dir / f"{asset_id}{suffix}"
-            path.write_bytes(content)
-            jobs.db.execute("INSERT INTO uploads(id,filename,storage_path,mime_type,size,created_at) VALUES(?,?,?,?,?,?)", (asset_id, Path(upload.filename or "image").name[:160], str(path), content_type, len(content), time.time()))
-            results.append({"id": asset_id, "filename": Path(upload.filename or "image").name, "mime_type": content_type, "size": len(content), "width": width, "height": height})
+            results.append(asset)
         return {"assets": results}
 
     async def create_job(request: Request, kind: str, payload: ImageJobRequest | VideoJobRequest):
@@ -226,31 +228,94 @@ def register_public_routes(app, settings: Settings, pairing: PairingService, job
     async def cancel_job(request: Request, job_id: str):
         device(request)
         try:
-            return _public_job(jobs.cancel(job_id))
+            return _public_job(await jobs.cancel_async(job_id))
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="job not found") from exc
 
     @router.get("/artifacts")
-    async def artifacts(request: Request):
+    async def artifacts(request: Request, limit: int | None = None, offset: int = 0):
         device(request)
-        return {"artifacts": jobs.list_artifacts()}
+        if limit is None:
+            return {"artifacts": jobs.list_artifacts()}
+        safe_limit = max(1, min(limit, 200))
+        safe_offset = max(0, offset)
+        rows = jobs.list_artifacts(limit=safe_limit + 1, offset=safe_offset)
+        return {"artifacts": rows[:safe_limit], "has_more": len(rows) > safe_limit}
+
+    @router.get("/artifacts/{artifact_id}/thumbnail")
+    async def artifact_thumbnail(request: Request, artifact_id: str):
+        device(request)
+        try:
+            artifact, path = jobs.get_artifact_file(artifact_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="artifact not found") from exc
+        try:
+            content = await run_in_threadpool(
+                _artifact_thumbnail,
+                path,
+                jobs.thumbnail_dir,
+                artifact_id,
+                artifact["mime_type"],
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="artifact thumbnail unavailable") from exc
+        except (UnidentifiedImageError, Image.DecompressionBombError, Image.DecompressionBombWarning, OSError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail="invalid artifact media") from exc
+        return Response(content, media_type="image/webp", headers={"Cache-Control": "private, max-age=86400"})
+
+    @router.post("/artifacts/{artifact_id}/import")
+    async def import_artifact_image(request: Request, artifact_id: str):
+        device(request)
+        try:
+            artifact, path = jobs.get_artifact_file(artifact_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="artifact not found") from exc
+        mime_type = str(artifact["mime_type"]).lower()
+        if mime_type not in {"image/png", "image/jpeg", "image/webp"}:
+            raise HTTPException(status_code=422, detail="only PNG, JPEG, and WebP artifacts can be imported as references")
+        size = path.stat().st_size
+        if size < 1 or size > settings.max_upload_size_bytes:
+            raise HTTPException(status_code=413, detail="image exceeds upload limit")
+        suffix = path.suffix.lower() or _suffix_for_mime(mime_type)
+        try:
+            return await run_in_threadpool(
+                _save_upload_asset,
+                settings,
+                jobs,
+                filename=f"{artifact_id}{suffix}",
+                suffix=suffix,
+                content_type=mime_type,
+                source_path=path,
+                size=size,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @router.get("/artifacts/{artifact_id}/content")
     async def artifact_content(request: Request, artifact_id: str):
         device(request)
         try:
-            artifact = jobs.get_artifact(artifact_id)
-            total = artifact["size"]
+            artifact, path = jobs.get_artifact_file(artifact_id)
+            total = int(artifact["size"])
             range_header = request.headers.get("range")
-            start, end, partial = 0, total - 1, False
-            if range_header:
-                start, end = _parse_range(range_header, total)
-                partial = True
-            content, _, mime = jobs.read_artifact(artifact_id, start, end)
-            headers = {"Accept-Ranges": "bytes", "Content-Length": str(len(content))}
-            if partial:
-                headers["Content-Range"] = f"bytes {start}-{end}/{total}"
-            return Response(content, status_code=206 if partial else 200, media_type=mime, headers=headers)
+            if not range_header:
+                return FileResponse(
+                    path,
+                    media_type=artifact["mime_type"],
+                    headers={"Accept-Ranges": "bytes"},
+                )
+            start, end = _parse_range(range_header, total)
+            headers = {
+                "Accept-Ranges": "bytes",
+                "Content-Range": f"bytes {start}-{end}/{total}",
+                "Content-Length": str(end - start + 1),
+            }
+            return StreamingResponse(
+                _iter_file_range(path, start, end),
+                status_code=206,
+                media_type=artifact["mime_type"],
+                headers=headers,
+            )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="artifact not found") from exc
         except ValueError as exc:
@@ -270,16 +335,17 @@ def register_public_routes(app, settings: Settings, pairing: PairingService, job
         return {"libraries": [{"id": root.id, "name": root.name, "recursive": root.recursive} for root in libraries.load() if root.enabled]}
 
     @router.get("/libraries/{library_id}/images")
-    async def library_images(request: Request, library_id: str, limit: int = 50, offset: int = 0, search: str = ""):
+    async def library_images(request: Request, library_id: str, limit: int = 50, offset: int = 0, search: str = "", refresh: int = 0):
         device(request)
         root = next((item for item in libraries.load() if item.id == library_id and item.enabled), None)
         if root is None:
             raise HTTPException(status_code=404, detail="library not found")
-        _sync_library(jobs, root)
+        if offset <= 0 or refresh:
+            await run_in_threadpool(_sync_library, jobs, root)
         limit = max(1, min(limit, 200))
         offset = max(0, offset)
         rows = jobs.db.fetchall(
-            "SELECT id,relative_path,mime_type,size,mtime FROM library_images WHERE library_id=? AND relative_path LIKE ? ORDER BY mtime DESC LIMIT ? OFFSET ?",
+            "SELECT id,relative_path,mime_type,size,mtime FROM library_images WHERE library_id=? AND relative_path LIKE ? ORDER BY mtime DESC, id DESC LIMIT ? OFFSET ?",
             (library_id, f"%{search}%", limit, offset),
         )
         return {"images": [{"id": row["id"], "name": Path(row["relative_path"]).name, "relative_path": row["relative_path"], "mime_type": row["mime_type"], "size": row["size"], "mtime": row["mtime"], "thumbnail_url": f"/api/v1/library-images/{row['id']}/thumbnail", "content_url": f"/api/v1/library-images/{row['id']}/content"} for row in rows]}
@@ -288,7 +354,7 @@ def register_public_routes(app, settings: Settings, pairing: PairingService, job
     async def library_image_content(request: Request, image_id: str):
         device(request)
         row, path = _resolve_library_image(jobs, libraries, image_id)
-        return Response(path.read_bytes(), media_type=row["mime_type"])
+        return FileResponse(path, media_type=row["mime_type"], headers={"Cache-Control": "private, max-age=3600"})
 
     @router.post("/library-images/{image_id}/import")
     async def import_library_image(request: Request, image_id: str):
@@ -298,16 +364,18 @@ def register_public_routes(app, settings: Settings, pairing: PairingService, job
         if size < 1 or size > settings.max_upload_size_bytes:
             raise HTTPException(status_code=413, detail="image exceeds upload limit")
         try:
-            width, height = _image_dimensions(path.read_bytes())
+            return await run_in_threadpool(
+                _save_upload_asset,
+                settings,
+                jobs,
+                filename=path.name,
+                suffix=path.suffix.lower(),
+                content_type=row["mime_type"],
+                source_path=path,
+                size=size,
+            )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        asset_id = "asset_" + secrets.token_urlsafe(12)
-        upload_dir = Path(settings.data_dir) / "uploads"
-        upload_dir.mkdir(parents=True, exist_ok=True)
-        target = upload_dir / f"{asset_id}{path.suffix.lower()}"
-        shutil.copyfile(path, target)
-        jobs.db.execute("INSERT INTO uploads(id,filename,storage_path,mime_type,size,created_at) VALUES(?,?,?,?,?,?)", (asset_id, path.name[:160], str(target), row["mime_type"], size, time.time()))
-        return {"id": asset_id, "filename": path.name, "mime_type": row["mime_type"], "size": size, "width": width, "height": height}
 
     @router.get("/library-images/{image_id}/thumbnail")
     async def library_image_thumbnail(request: Request, image_id: str):
@@ -328,7 +396,65 @@ def _public_job(job: dict) -> dict:
     result = {key: job.get(key) for key in ("id", "kind", "status", "prompt_id", "error", "created_at", "updated_at", "started_at", "artifacts")}
     payload = job.get("payload") or {}
     result["workflow"] = payload.get("workflow") or ("qwen_edit_2511" if job.get("kind") == "image" else "minimax_h3")
+    if isinstance(payload.get("prompt"), str):
+        result["prompt"] = payload["prompt"]
+    for key in ("width", "height", "frames", "seed", "edit_size_mode", "scale_factor"):
+        if payload.get(key) is not None:
+            result[key] = payload[key]
+    if isinstance(payload.get("reference_asset_ids"), list):
+        result["reference_asset_ids"] = payload["reference_asset_ids"]
+    if job.get("queue_position") is not None:
+        result["queue_position"] = job["queue_position"]
+    if job.get("progress") is not None:
+        result["progress"] = job["progress"]
     return result
+
+
+def _suffix_for_mime(mime_type: str) -> str:
+    return {"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp"}.get(mime_type, ".png")
+
+
+def _save_upload_asset(
+    settings: Settings,
+    jobs: JobService,
+    *,
+    filename: str,
+    suffix: str,
+    content_type: str,
+    content: bytes | None = None,
+    source_path: Path | None = None,
+    size: int | None = None,
+) -> dict:
+    raw = content if content is not None else source_path.read_bytes()  # type: ignore[union-attr]
+    width, height = _image_dimensions(raw)
+    asset_id = "asset_" + secrets.token_urlsafe(12)
+    upload_dir = Path(settings.data_dir) / "uploads"
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    target = upload_dir / f"{asset_id}{suffix}"
+    if content is not None:
+        target.write_bytes(content)
+        actual_size = len(content)
+    else:
+        assert source_path is not None
+        shutil.copyfile(source_path, target)
+        actual_size = size if size is not None else target.stat().st_size
+    jobs.db.execute(
+        "INSERT INTO uploads(id,filename,storage_path,mime_type,size,created_at) VALUES(?,?,?,?,?,?)",
+        (asset_id, filename[:160], str(target), content_type, actual_size, time.time()),
+    )
+    return {"id": asset_id, "filename": filename, "mime_type": content_type, "size": actual_size, "width": width, "height": height}
+
+
+def _iter_file_range(path: Path, start: int, end: int, chunk_size: int = 262144):
+    remaining = end - start + 1
+    with path.open("rb") as handle:
+        handle.seek(start)
+        while remaining > 0:
+            chunk = handle.read(min(chunk_size, remaining))
+            if not chunk:
+                break
+            remaining -= len(chunk)
+            yield chunk
 
 
 def _image_dimensions(content: bytes) -> tuple[int, int]:
@@ -464,39 +590,85 @@ def _resolve_library_image(jobs: JobService, libraries: LibraryService, image_id
     return row, path
 
 
-def _library_thumbnail(path: Path, cache_dir: Path, image_id: str) -> bytes:
+def _cached_thumbnail(path: Path, cache_dir: Path, item_id: str, builder) -> bytes:
     stat = path.stat()
     version = hashlib.sha256(f"webp384-v1:{path}:{stat.st_mtime_ns}:{stat.st_size}".encode("utf-8")).hexdigest()[:20]
-    cache_path = cache_dir / f"{image_id}-{version}.webp"
+    cache_path = cache_dir / f"{item_id}-{version}.webp"
     try:
         return cache_path.read_bytes()
     except FileNotFoundError:
         pass
 
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", Image.DecompressionBombWarning)
-        with Image.open(path) as original:
-            original.seek(0)
-            with ImageOps.exif_transpose(original) as oriented:
-                oriented.thumbnail((384, 384), Image.Resampling.LANCZOS)
-                output = BytesIO()
-                oriented.convert("RGBA").save(output, format="WEBP", quality=80)
-                content = output.getvalue()
+    content = builder()
 
     try:
         cache_dir.mkdir(parents=True, exist_ok=True)
-        temporary = cache_dir / f"{image_id}-{version}-{secrets.token_hex(8)}.tmp"
+        temporary = cache_dir / f"{item_id}-{version}-{secrets.token_hex(8)}.tmp"
         try:
             temporary.write_bytes(content)
             os.replace(temporary, cache_path)
         finally:
             temporary.unlink(missing_ok=True)
-        for stale in cache_dir.glob(f"{image_id}-*.webp"):
+        for stale in cache_dir.glob(f"{item_id}-*.webp"):
             if stale != cache_path:
                 stale.unlink(missing_ok=True)
     except OSError:
         pass
     return content
+
+
+def _encode_image_thumbnail(image: Image.Image) -> bytes:
+    image.thumbnail((384, 384), Image.Resampling.LANCZOS)
+    output = BytesIO()
+    image.convert("RGBA").save(output, format="WEBP", quality=80)
+    return output.getvalue()
+
+
+def _library_thumbnail(path: Path, cache_dir: Path, image_id: str) -> bytes:
+    def build() -> bytes:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(path) as original:
+                original.seek(0)
+                with ImageOps.exif_transpose(original) as oriented:
+                    return _encode_image_thumbnail(oriented)
+
+    return _cached_thumbnail(path, cache_dir, image_id, build)
+
+
+def _extract_video_frame_webp(path: Path) -> bytes:
+    try:
+        import cv2
+
+        cap = cv2.VideoCapture(str(path))
+        try:
+            ok, frame = cap.read()
+        finally:
+            cap.release()
+        if ok and frame is not None:
+            rgb = frame[:, :, ::-1]
+            with Image.fromarray(rgb) as image:
+                return _encode_image_thumbnail(image)
+    except Exception:
+        pass
+
+    try:
+        import imageio.v3 as iio
+
+        frame = iio.imread(path, index=0)
+        if frame is not None:
+            with Image.fromarray(frame) as image:
+                return _encode_image_thumbnail(image)
+    except Exception:
+        pass
+
+    raise FileNotFoundError("video thumbnail unavailable")
+
+
+def _artifact_thumbnail(path: Path, cache_dir: Path, artifact_id: str, mime_type: str) -> bytes:
+    if str(mime_type).lower().startswith("video/"):
+        return _cached_thumbnail(path, cache_dir, artifact_id, lambda: _extract_video_frame_webp(path))
+    return _library_thumbnail(path, cache_dir, artifact_id)
 
 
 def _sync_library(jobs: JobService, root) -> None:
@@ -505,6 +677,7 @@ def _sync_library(jobs: JobService, root) -> None:
         return
     iterator = root_path.rglob("*") if root.recursive else root_path.glob("*")
     allowed = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}
+    seen: dict[str, tuple[str, str, str, int, float]] = {}
     for path in iterator:
         try:
             resolved = path.resolve()
@@ -513,9 +686,28 @@ def _sync_library(jobs: JobService, root) -> None:
             relative = resolved.relative_to(root_path).as_posix()
             stat = resolved.stat()
             image_id = "libimg_" + hashlib.sha256(f"{root.id}:{relative}".encode("utf-8")).hexdigest()[:24]
-            jobs.db.execute(
-                "INSERT INTO library_images(id,library_id,relative_path,storage_path,mime_type,size,mtime) VALUES(?,?,?,?,?,?,?) ON CONFLICT(library_id,relative_path) DO UPDATE SET storage_path=excluded.storage_path,mime_type=excluded.mime_type,size=excluded.size,mtime=excluded.mtime",
-                (image_id, root.id, relative, str(resolved), allowed[resolved.suffix.lower()], stat.st_size, stat.st_mtime),
-            )
+            seen[relative] = (image_id, str(resolved), allowed[resolved.suffix.lower()], stat.st_size, stat.st_mtime)
         except OSError:
             continue
+
+    with jobs.db.transaction() as connection:
+        existing = {
+            row["relative_path"]: (row["id"], row["storage_path"], row["mime_type"], row["size"], row["mtime"])
+            for row in connection.execute(
+                "SELECT id,relative_path,storage_path,mime_type,size,mtime FROM library_images WHERE library_id=?",
+                (root.id,),
+            )
+        }
+        upserts = [
+            (image_id, root.id, relative, storage_path, mime_type, size, mtime)
+            for relative, (image_id, storage_path, mime_type, size, mtime) in seen.items()
+            if existing.get(relative) != (image_id, storage_path, mime_type, size, mtime)
+        ]
+        if upserts:
+            connection.executemany(
+                "INSERT INTO library_images(id,library_id,relative_path,storage_path,mime_type,size,mtime) VALUES(?,?,?,?,?,?,?) ON CONFLICT(library_id,relative_path) DO UPDATE SET storage_path=excluded.storage_path,mime_type=excluded.mime_type,size=excluded.size,mtime=excluded.mtime",
+                upserts,
+            )
+        removed_ids = [(existing[rel][0],) for rel in existing if rel not in seen]
+        if removed_ids:
+            connection.executemany("DELETE FROM library_images WHERE id=?", removed_ids)

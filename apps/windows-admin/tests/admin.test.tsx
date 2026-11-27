@@ -13,6 +13,9 @@ describe("AdminApp", () => {
       const url = String(input);
       if (url.endsWith("/admin/api/session")) return jsonResponse({ csrf_token: "csrf-123" });
       if (url.endsWith("/api/v1/health")) return jsonResponse({ gateway: { status: "online" }, comfyui: { status: "online", version: "0.3.0" } });
+      if (url.endsWith("/admin/api/network")) return jsonResponse({ public_port: 3000, urls: ["http://192.168.1.20:3000"] });
+      if (url.endsWith("/admin/api/pairing-code")) return jsonResponse({ code: "123456", ttl_seconds: 300, expires_at: Math.floor(Date.now() / 1000) + 300 });
+      if (url.endsWith("/admin/api/devices")) return jsonResponse({ devices: [{ id: "dev-1", name: "Pixel 9", created_at: 1700000000, last_seen_at: null, revoked: false }] });
       if (url.endsWith("/admin/api/libraries") && (!init?.method || init.method === "GET")) return jsonResponse({ libraries: [] });
       if (url.endsWith("/admin/api/filesystem/drives")) return jsonResponse({ drives: ["C:\\"] });
       if (url.includes("/admin/api/filesystem/directories")) return jsonResponse({ directories: ["C:\\Pictures"] });
@@ -194,5 +197,15 @@ describe("AdminApp", () => {
     expect(screen.getByRole("dialog", { name: "确认删除" })).toHaveTextContent("仅删除目录配置，不会删除原图");
     await userEvent.click(within(screen.getByRole("dialog", { name: "确认删除" })).getByRole("button", { name: "确认删除" }));
     await waitFor(() => expect(fetch).toHaveBeenCalledWith("/admin/api/libraries/pictures-2", expect.objectContaining({ method: "DELETE", headers: expect.objectContaining({ "x-csrf-token": "csrf-123" }) })));
+  });
+
+  it("shows LAN url, QR pairing code, and confirms before revoking a device", async () => {
+    render(<AdminApp />);
+    expect(await screen.findByText("http://192.168.1.20:3000")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "生成配对码" }));
+    expect(await screen.findByText("123456")).toBeInTheDocument();
+    expect(screen.getByLabelText("手机扫码配对二维码")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "撤销" }));
+    expect(screen.getByRole("dialog", { name: "确认撤销设备" })).toBeInTheDocument();
   });
 });

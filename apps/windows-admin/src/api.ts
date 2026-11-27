@@ -12,6 +12,8 @@ export type Health = {
 };
 
 export type Device = { id: string; name: string; created_at: number; last_seen_at: number | null; revoked: boolean };
+export type NetworkInfo = { public_port: number; urls: string[] };
+export type PairingCodeInfo = { code: string; ttl_seconds?: number; expires_at?: number };
 
 let csrfToken: string | null = null;
 
@@ -24,7 +26,7 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(url: string, init: RequestInit = {}, mutation = false): Promise<T> {
+async function request<T>(url: string, init: RequestInit = {}, mutation = false, retriedCsrf = false): Promise<T> {
   if (mutation && !csrfToken) await getSession();
   const sourceHeaders = new Headers(init.headers);
   const headers: Record<string, string> = Object.fromEntries(sourceHeaders.entries());
@@ -43,6 +45,11 @@ async function request<T>(url: string, init: RequestInit = {}, mutation = false)
       if (body.detail) detail = body.detail;
     } catch {
       // The status message is enough when the response is not JSON.
+    }
+    if (mutation && !retriedCsrf && response.status === 403 && detail.toLowerCase().includes("csrf")) {
+      csrfToken = null;
+      await getSession();
+      return request<T>(url, init, mutation, true);
     }
     throw new ApiError(detail, response.status);
   }
@@ -64,12 +71,25 @@ export async function loadLibraries() {
   return (await request<{ libraries: Library[] }>("/admin/api/libraries")).libraries;
 }
 
+export async function createPairingSession(): Promise<PairingCodeInfo> {
+  return request<PairingCodeInfo>("/admin/api/pairing-code", { method: "POST" }, true);
+}
+
 export async function createPairingCode() {
-  return (await request<{ code: string }>("/admin/api/pairing-code", { method: "POST" }, true)).code;
+  return (await createPairingSession()).code;
+}
+
+export async function loadNetwork(): Promise<NetworkInfo> {
+  const data = await request<Partial<NetworkInfo>>("/admin/api/network");
+  return {
+    public_port: typeof data.public_port === "number" ? data.public_port : 3000,
+    urls: Array.isArray(data.urls) ? data.urls : [],
+  };
 }
 
 export async function loadDevices() {
-  return (await request<{ devices: Device[] }>("/admin/api/devices")).devices;
+  const data = await request<{ devices?: Device[] }>("/admin/api/devices");
+  return Array.isArray(data.devices) ? data.devices : [];
 }
 
 export function revokeDevice(id: string) {

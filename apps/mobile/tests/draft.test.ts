@@ -21,6 +21,13 @@ import {
   updateWorkflowPrompt,
   initialEditScale,
   updateWorkflowValue,
+  remapPictureTokensOnMove,
+  remapPictureTokensOnRemove,
+  normalizeGatewayUrl,
+  parsePairingDeepLink,
+  formatVideoDuration,
+  isValidVideoFrames,
+  formatJobStatus,
 } from "../src/domain/draft";
 
 describe("mobile generation draft", () => {
@@ -164,5 +171,26 @@ describe("mobile generation draft", () => {
     }
     expect(() => calculateImageDimensions("bad", 1)).toThrow();
     expect(() => calculateImageDimensions("1:1", 2)).toThrow();
+  });
+
+  it("remaps Picture tokens on reference move/remove without collapsing distinct indices", () => {
+    expect(remapPictureTokensOnMove("把 <Picture 1> 放到 <Picture 2> 旁", 0, 1)).toBe("把 <Picture 2> 放到 <Picture 1> 旁");
+    expect(remapPictureTokensOnMove("<Picture 1> <Picture 2> <Picture 3>", 2, 0)).toBe("<Picture 2> <Picture 3> <Picture 1>");
+    expect(remapPictureTokensOnRemove("把 <Picture 1> 放到 <Picture 2> 上", 0, 1)).toBe("把 放到 <Picture 1> 上");
+    expect(remapPictureTokensOnRemove("keep <Picture 1>", 0, 0)).toBe("keep");
+  });
+
+  it("parses pairing deep links, normalizes gateway URLs, and formats status and video duration", () => {
+    expect(normalizeGatewayUrl(" 192.168.1.20:3000/ ")).toBe("http://192.168.1.20:3000");
+    expect(parsePairingDeepLink("remote-comfyui://pair?url=http%3A%2F%2F192.168.1.20%3A3000&code=654321")).toEqual({
+      baseUrl: "http://192.168.1.20:3000",
+      code: "654321",
+    });
+    expect(parsePairingDeepLink("remote-comfyui://pair?url=bad")).toEqual({ baseUrl: "http://bad" });
+    expect(parsePairingDeepLink("https://example.com")).toBeNull();
+    expect(isValidVideoFrames(124)).toBe(true);
+    expect(isValidVideoFrames(100)).toBe(false);
+    expect(formatVideoDuration(124)).toBe("约 5.2 秒");
+    expect(formatJobStatus("running")).toBe("生成中");
   });
 });

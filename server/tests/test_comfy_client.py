@@ -27,7 +27,13 @@ async def test_client_uploads_prompt_and_reads_history_queue_and_view():
         if request.url.path == "/history/prompt-1":
             return httpx.Response(200, json={"prompt-1": {"status": {"completed": True}}})
         if request.url.path == "/queue":
+            if request.method == "POST":
+                payload = json.loads((await request.aread()).decode())
+                assert payload == {"delete": ["prompt-1"]}
+                return httpx.Response(200)
             return httpx.Response(200, json={"queue_running": [], "queue_pending": []})
+        if request.url.path == "/interrupt":
+            return httpx.Response(200)
         if request.url.path == "/view":
             assert request.url.params["filename"] == "result.png"
             assert request.url.params["type"] == "output"
@@ -39,7 +45,13 @@ async def test_client_uploads_prompt_and_reads_history_queue_and_view():
     queued = await client.queue_prompt({"1": {"class_type": "LoadImage", "inputs": {"image": "reference.png"}}}, client_id="client-1")
     history = await client.get_history("prompt-1")
     queue = await client.get_queue()
+    await client.delete_queue_items(["prompt-1"])
+    await client.interrupt()
     viewed = await client.view("result.png")
+
+    assert client.ws_url("c-1") == "ws://127.0.0.1:8188/ws?clientId=c-1"
+    assert ("POST", "/queue") in seen
+    assert ("POST", "/interrupt") in seen
 
     assert uploaded["name"] == "reference.png"
     assert queued["prompt_id"] == "prompt-1"

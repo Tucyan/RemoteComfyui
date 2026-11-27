@@ -87,6 +87,10 @@ async def test_admin_can_create_list_and_revoke_pairing_devices(tmp_path):
         assert created.status_code == 200
         code = created.json()["code"]
         assert len(code) == 6 and code.isdigit()
+        assert created.json()["ttl_seconds"] > 0
+        network = await client.get("/admin/api/network")
+        assert network.status_code == 200
+        assert network.json()["public_port"] == 3000
         public = create_public_app(_settings(tmp_path))
         public_transport = httpx.ASGITransport(app=public)
         async with httpx.AsyncClient(transport=public_transport, base_url="http://127.0.0.1:3000") as public_client:

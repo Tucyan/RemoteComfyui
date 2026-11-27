@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import ipaddress
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import httpx
 
@@ -70,8 +70,25 @@ class ComfyUIClient:
     async def get_history(self, prompt_id: str) -> dict[str, Any]:
         return self._json(await self._request("GET", f"/history/{self._safe_id(prompt_id)}"))
 
+    def ws_url(self, client_id: str | None = None) -> str:
+        ws_base = "wss://" + self.base_url[8:] if self.base_url.startswith("https://") else "ws://" + self.base_url[7:]
+        if client_id:
+            return f"{ws_base}/ws?clientId={quote(client_id)}"
+        return f"{ws_base}/ws"
+
     async def get_queue(self) -> dict[str, Any]:
         return self._json(await self._request("GET", "/queue"))
+
+    async def interrupt(self) -> dict[str, Any]:
+        response = await self._request("POST", "/interrupt")
+        return self._json(response) if response.content.strip() else {}
+
+    async def delete_queue_items(self, prompt_ids: Sequence[str]) -> dict[str, Any]:
+        cleaned = [self._safe_id(item) for item in prompt_ids]
+        if not cleaned:
+            return {}
+        response = await self._request("POST", "/queue", json={"delete": cleaned})
+        return self._json(response) if response.content.strip() else {}
 
     async def view(self, filename: str, *, subfolder: str = "", folder_type: str = "output") -> bytes:
         if not filename or "\x00" in filename or ".." in filename.replace("\\", "/").split("/"):

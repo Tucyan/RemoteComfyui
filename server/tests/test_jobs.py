@@ -313,3 +313,117 @@ async def test_worker_fails_unknown_image_workflow_without_queueing(tmp_path):
     assert result["status"] == "failed"
     assert "unsupported image workflow" in result["error"]
     assert comfy.queued == []
+
+
+@pytest.mark.asyncio
+async def test_reconcile_tracks_queue_pending_running_and_lost_jobs(tmp_path):
+    now = [100.0]
+
+    class QueueComfy(FakeComfy):
+        def __init__(self):
+            super().__init__()
+            self.queue_payload = {"queue_running": [], "queue_pending": [[0, "p-pending"]]}
+            self.deleted = []
+            self.interrupted = 0
+
+        async def get_history(self, prompt_id):
+            return {}
+
+        async def get_queue(self):
+            return self.queue_payload
+
+        async def delete_queue_items(self, prompt_ids):
+            self.deleted.extend(prompt_ids)
+            return {}
+
+        async def interrupt(self):
+            self.interrupted += 1
+            return {}
+
+    comfy = QueueComfy()
+    service = JobService(Database(tmp_path / "jobs.db"), comfy, tmp_path, clock=lambda: now[0])
+    pending = service.create_job("image", {"reference_images": ["a.png"], "prompt": "pending"})
+    service.mark_submitted(pending["id"], "p-pending")
+
+    await service.reconcile()
+    pending_job = service.get_job(pending["id"])
+    assert pending_job["status"] == "submitted"
+    assert pending_job["started_at"] is None
+    assert pending_job["queue_position"] == 1
+
+    comfy.queue_payload = {"queue_running": [[0, "p-pending"]], "queue_pending": []}
+    now[0] = 103.0
+    await service.reconcile()
+    running_job = service.get_job(pending["id"])
+    assert running_job["status"] == "running"
+    assert running_job["started_at"] == 103.0
+
+    canceled = await service.cancel_async(pending["id"])
+    assert canceled["status"] == "canceled"
+    assert comfy.interrupted == 1
+    assert "p-pending" in comfy.deleted
+
+    lost = service.create_job("image", {"reference_images": ["b.png"], "prompt": "lost"})
+    service.mark_submitted(lost["id"], "p-lost")
+    comfy.queue_payload = {"queue_running": [], "queue_pending": []}
+    now[0] = 109.0
+    await service.reconcile()
+    assert service.get_job(lost["id"])["status"] == "failed"
+
+
+@pytest.mark.asyncio
+async def test_failed_output_downloads_mark_job_failed_and_artifacts_sort_newest_first(tmp_path):
+    now = [10.0]
+
+    class BrokenViewComfy(FakeComfy):
+        async def view(self, filename, **kwargs):
+            raise RuntimeError("comfy view failed")
+
+    service = JobService(Database(tmp_path / "jobs.db"), BrokenViewComfy(), tmp_path, clock=lambda: now[0])
+    failed_job = service.create_job("image", {"reference_images": ["a.png"], "prompt": "broken"})
+    await service._apply_history(
+        failed_job["id"],
+        "p-1",
+        {"p-1": {"status": {"completed": True}, "outputs": {"22": {"images": [{"filename": "r.png"}]}}}},
+    )
+    assert service.get_job(failed_job["id"])["status"] == "failed"
+
+    first_job = service.create_job("image", {"workflow": "qwen_edit_2511", "prompt": "first prompt"})
+    now[0] = 20.0
+    first_art = service.add_artifact(first_job["id"], "image/png", b"first", "first.png")
+    now[0] = 30.0
+    second_art = service.add_artifact(first_job["id"], "image/png", b"second", "second.png")
+
+    listed = service.list_artifacts()
+    assert [item["id"] for item in listed] == [second_art["id"], first_art["id"]]
+    assert listed[0]["prompt"] == "first prompt"
+    assert listed[0]["workflow"] == "qwen_edit_2511"
+
+
+def test_cleanup_stale_uploads_keeps_recent_and_active_assets(tmp_path):
+    now = [1000.0]
+    service = JobService(Database(tmp_path / "jobs.db"), FakeComfy(), tmp_path, clock=lambda: now[0])
+    upload_dir = tmp_path / "uploads"
+    upload_dir.mkdir(parents=True)
+    stale_file = upload_dir / "asset_old.png"
+    kept_file = upload_dir / "asset_kept.png"
+    stale_file.write_bytes(b"old")
+    kept_file.write_bytes(b"kept")
+
+    service.db.execute(
+        "INSERT INTO uploads(id,filename,storage_path,mime_type,size,created_at) VALUES(?,?,?,?,?,?)",
+        ("asset_old", "old.png", str(stale_file), "image/png", 3, 1.0),
+    )
+    service.db.execute(
+        "INSERT INTO uploads(id,filename,storage_path,mime_type,size,created_at) VALUES(?,?,?,?,?,?)",
+        ("asset_kept", "kept.png", str(kept_file), "image/png", 4, 1.0),
+    )
+    service.create_job(
+        "image",
+        {"prompt": "active", "reference_files": [{"asset_id": "asset_kept", "filename": "kept.png", "path": str(kept_file)}]},
+    )
+
+    removed = service.cleanup_stale_uploads(max_age_seconds=500.0)
+    assert removed == 1
+    assert not stale_file.exists()
+    assert kept_file.exists()

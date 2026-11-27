@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { RemoteApi } from "../src/api/client";
+import { ApiError, humanizeApiError, RemoteApi } from "../src/api/client";
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -85,5 +85,24 @@ describe("mobile API client", () => {
     await api.deleteArtifact("artifact_1");
     expect(fetchMock).toHaveBeenNthCalledWith(1, "http://gateway:3000/api/v1/jobs/video", expect.objectContaining({ body: JSON.stringify({ prompt: "video", referenceAssetIds: ["asset_1"], width: 640, height: 960, frames: 141 }) }));
     expect(fetchMock).toHaveBeenNthCalledWith(2, "http://gateway:3000/api/v1/artifacts/artifact_1", expect.objectContaining({ method: "DELETE", headers: { Authorization: "Bearer rc_test" } }));
+  });
+
+  it("omits Authorization header on unauthenticated calls and supports search, artifact import, and localized errors", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response(JSON.stringify({ gateway: { status: "online" } }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ images: [] }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ id: "asset_art", filename: "a.png", mime_type: "image/png", size: 10, width: 512, height: 512 }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ detail: "invalid device token" }), { status: 401 }));
+
+    const api = new RemoteApi("http://gateway:3000", "rc_test");
+    await api.health();
+    expect(fetchMock).toHaveBeenNthCalledWith(1, "http://gateway:3000/api/v1/health", expect.objectContaining({ headers: {} }));
+
+    await api.listLibraryImages("gallery", 0, 50, { search: "cat", refresh: true });
+    expect(fetchMock).toHaveBeenNthCalledWith(2, "http://gateway:3000/api/v1/libraries/gallery/images?offset=0&limit=50&search=cat&refresh=1", expect.anything());
+
+    await expect(api.importArtifactImage("artifact_1")).resolves.toMatchObject({ id: "asset_art", width: 512 });
+    await expect(api.listJobs()).rejects.toMatchObject({ status: 401, code: "auth" } satisfies Partial<ApiError>);
+    expect(humanizeApiError(400, "invalid or expired pairing code")).toContain("配对码无效");
   });
 });

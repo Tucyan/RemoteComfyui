@@ -172,6 +172,82 @@ export function renumberPictureTokens(prompt: string, references: string[]): str
   });
 }
 
+export function remapPictureTokensOnMove(prompt: string, fromIndex: number, toIndex: number): string {
+  if (fromIndex === toIndex || fromIndex < 0 || toIndex < 0) return prompt;
+  return prompt.replace(/<Picture\s+(\d+)>/gi, (match, rawIndex: string) => {
+    const pos = Number(rawIndex) - 1;
+    if (!Number.isInteger(pos) || pos < 0) return match;
+    let nextPos = pos;
+    if (pos === fromIndex) nextPos = toIndex;
+    else if (fromIndex < toIndex && pos > fromIndex && pos <= toIndex) nextPos = pos - 1;
+    else if (toIndex < fromIndex && pos >= toIndex && pos < fromIndex) nextPos = pos + 1;
+    return `<Picture ${nextPos + 1}>`;
+  });
+}
+
+export function remapPictureTokensOnRemove(prompt: string, removedIndex: number, nextCount: number): string {
+  if (nextCount <= 0) {
+    return prompt.replace(/\s*<Picture\s+\d+>\s*/gi, " ").trim();
+  }
+  return prompt
+    .replace(/\s*<Picture\s+(\d+)>/gi, (match, rawIndex: string) => {
+      const pos = Number(rawIndex) - 1;
+      if (!Number.isInteger(pos) || pos < 0) return match;
+      if (pos === removedIndex) return "";
+      const leadingSpace = /^\s/.test(match) ? " " : "";
+      const mapped = pos > removedIndex ? Math.min(pos - 1, nextCount - 1) : Math.min(pos, nextCount - 1);
+      return `${leadingSpace}<Picture ${mapped + 1}>`;
+    })
+    .replace(/\s{2,}/g, " ")
+    .trimStart();
+}
+
+export function isValidVideoFrames(frames: number): boolean {
+  return Number.isInteger(frames) && frames >= 5 && frames <= 362 && (frames - 5) % 17 === 0;
+}
+
+export function formatVideoDuration(frames: number, fps = 24): string {
+  if (!Number.isFinite(frames) || frames <= 0 || fps <= 0) return "—";
+  return `约 ${(frames / fps).toFixed(1)} 秒`;
+}
+
+export const JOB_STATUS_LABELS: Record<string, string> = {
+  queued: "排队中",
+  uploading: "上传参考图",
+  submitted: "等待 ComfyUI",
+  running: "生成中",
+  succeeded: "已完成",
+  failed: "失败",
+  canceled: "已取消",
+};
+
+export function formatJobStatus(status: string): string {
+  return JOB_STATUS_LABELS[status] ?? status;
+}
+
+export function normalizeGatewayUrl(raw: string): string {
+  const trimmed = raw.trim().replace(/\/+$/, "");
+  if (!trimmed) return "";
+  return /^https?:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
+}
+
+export function parsePairingDeepLink(rawUrl: string): { baseUrl?: string; code?: string } | null {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "remote-comfyui:" || (parsed.hostname !== "pair" && parsed.pathname !== "//pair" && parsed.pathname !== "/pair")) {
+      return null;
+    }
+    const rawGateway = parsed.searchParams.get("url")?.trim();
+    const rawCode = parsed.searchParams.get("code")?.trim();
+    const baseUrl = rawGateway ? normalizeGatewayUrl(rawGateway) : undefined;
+    const code = rawCode && /^\d{6}$/.test(rawCode) ? rawCode : undefined;
+    if (!baseUrl && !code) return null;
+    return { ...(baseUrl ? { baseUrl } : {}), ...(code ? { code } : {}) };
+  } catch {
+    return null;
+  }
+}
+
 export function validateVideoSettings(
   widthOrPreset: number | string,
   heightOrFrames: number,

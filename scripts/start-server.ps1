@@ -70,6 +70,32 @@ if ($Reload) {
 }
 
 Write-Host "Remote ComfyUI Gateway: http://${PublicHost}:${PublicPort}"
+$lanIps = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+    Where-Object {
+        $_.IPAddress -notmatch '^127\.' -and
+        $_.IPAddress -notmatch '^169\.254\.' -and
+        $_.AddressState -eq 'Preferred'
+    } |
+    Select-Object -ExpandProperty IPAddress -Unique
+if ($lanIps) {
+    foreach ($ip in $lanIps) {
+        Write-Host "手机接入参考地址: http://${ip}:${PublicPort}"
+    }
+}
+try {
+    $null = Invoke-RestMethod -Uri "$($env:REMOTE_COMFYUI_COMFYUI_URL)/system_stats" -TimeoutSec 2 -ErrorAction Stop
+    Write-Host "ComfyUI 状态: 在线 ($($env:REMOTE_COMFYUI_COMFYUI_URL))"
+} catch {
+    Write-Warning "当前未能连接到 ComfyUI ($($env:REMOTE_COMFYUI_COMFYUI_URL))，请确认本机 ComfyUI 已启动。"
+}
+try {
+    $fwRule = Get-NetFirewallPortFilter -Protocol TCP -ErrorAction Stop | Where-Object { $_.LocalPort -eq [string]$PublicPort }
+    if (-not $fwRule) {
+        Write-Host "提示: 未检测到端口 $PublicPort 的防火墙放行规则，若手机局域网无法访问，请参考 README 仅在专用网络放行 TCP $PublicPort。"
+    }
+} catch {
+    # Ignore environments without NetSecurity module.
+}
 Write-Host "ComfyUI upstream remains local-only: $($env:REMOTE_COMFYUI_COMFYUI_URL)"
 Write-Host "Data directory: $DataDir"
 Write-Host "Press Ctrl+C to stop the Gateway."

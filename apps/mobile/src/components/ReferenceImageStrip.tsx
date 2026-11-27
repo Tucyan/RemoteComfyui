@@ -6,12 +6,13 @@ export type ReferenceItem = { id: string; name: string; thumbnailSource: ImageSo
 
 type Props = {
   items: ReferenceItem[];
+  markFirstAsTarget?: boolean;
   onMove: (from: number, to: number) => void;
   onRemove: (index: number) => void;
   onInsertToken: (index: number) => void;
 };
 
-export function ReferenceImageStrip({ items, onMove, onRemove, onInsertToken }: Props) {
+export function ReferenceImageStrip({ items, markFirstAsTarget = false, onMove, onRemove, onInsertToken }: Props) {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const selected = items.find((item) => item.id === selectedId);
 
@@ -23,11 +24,15 @@ export function ReferenceImageStrip({ items, onMove, onRemove, onInsertToken }: 
             <Image source={item.thumbnailSource} style={styles.thumb} />
           </Pressable>
           <View style={styles.meta}>
-            <Text style={styles.number}>Picture {index + 1}</Text>
+            <View style={styles.titleRow}>
+              <Text style={styles.number}>Picture {index + 1}</Text>
+              {markFirstAsTarget && index === 0 && <Text style={styles.targetBadge}>目标图</Text>}
+              {item.width && item.height ? <Text style={styles.dims}>{item.width}×{item.height}</Text> : null}
+            </View>
             <Text numberOfLines={1} style={styles.name}>{item.name}</Text>
             <View style={styles.actions}>
-              <Pressable accessibilityLabel={`move reference ${index + 1} up`} disabled={index === 0} onPress={() => onMove(index, index - 1)} style={styles.smallButton}><Text>↑</Text></Pressable>
-              <Pressable accessibilityLabel={`move reference ${index + 1} down`} disabled={index === items.length - 1} onPress={() => onMove(index, index + 1)} style={styles.smallButton}><Text>↓</Text></Pressable>
+              <Pressable accessibilityLabel={`move reference ${index + 1} up`} disabled={index === 0} onPress={() => onMove(index, index - 1)} style={[styles.smallButton, index === 0 && styles.buttonDisabled]}><Text>↑</Text></Pressable>
+              <Pressable accessibilityLabel={`move reference ${index + 1} down`} disabled={index === items.length - 1} onPress={() => onMove(index, index + 1)} style={[styles.smallButton, index === items.length - 1 && styles.buttonDisabled]}><Text>↓</Text></Pressable>
               <Pressable accessibilityLabel={`insert picture ${index + 1}`} onPress={() => onInsertToken(index + 1)} style={styles.smallButton}><Text>&lt;N&gt;</Text></Pressable>
               <Pressable accessibilityLabel={`remove reference ${index + 1}`} onPress={() => onRemove(index)} style={[styles.smallButton, styles.remove]}><Text>删</Text></Pressable>
             </View>
@@ -41,7 +46,7 @@ export function ReferenceImageStrip({ items, onMove, onRemove, onInsertToken }: 
             <Text numberOfLines={1} style={styles.viewerTitle}>{selected?.name}</Text>
             <Pressable accessibilityRole="button" accessibilityLabel="关闭参考图预览" onPress={() => setSelectedId(null)}><Text style={styles.viewerClose}>关闭</Text></Pressable>
           </View>
-          {selected && <ZoomableImage key={selected.id} source={selected.previewSource} />}
+          {selected && <ZoomableImage key={selected.id} source={selected.previewSource} thumbnailSource={selected.thumbnailSource} />}
         </SafeAreaView>
       </Modal>
     </View>
@@ -57,10 +62,14 @@ const styles = StyleSheet.create({
   viewerTitle: { flex: 1, marginRight: 12, color: "#fff", fontSize: 15 },
   viewerClose: { color: "#fff", fontSize: 18, fontWeight: "700", padding: 8 },
   meta: { flex: 1, justifyContent: "space-between", minWidth: 0 },
+  titleRow: { flexDirection: "row", alignItems: "center", gap: 6 },
   number: { color: "#1b2a41", fontWeight: "700" },
+  targetBadge: { backgroundColor: "#d5eafb", color: "#1769aa", fontSize: 10, fontWeight: "700", paddingHorizontal: 6, paddingVertical: 1, borderRadius: 4 },
+  dims: { color: "#64748b", fontSize: 11 },
   name: { color: "#64748b", fontSize: 12 },
   actions: { flexDirection: "row", gap: 6 },
   smallButton: { minWidth: 34, minHeight: 32, alignItems: "center", justifyContent: "center", borderRadius: 5, backgroundColor: "#eef2f7", paddingHorizontal: 7 },
+  buttonDisabled: { opacity: 0.4 },
   remove: { backgroundColor: "#fee2e2" },
   empty: { color: "#64748b", paddingVertical: 12 },
 });

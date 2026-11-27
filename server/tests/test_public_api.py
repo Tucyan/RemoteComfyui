@@ -425,3 +425,59 @@ def test_image_request_accepts_json_numbers_for_scale_factor(value):
         }
     )
     assert request.scale_factor == value
+
+
+@pytest.mark.asyncio
+async def test_artifact_pagination_thumbnail_and_import_as_reference(tmp_path):
+    app, headers = _paired_app(tmp_path)
+    job = app.state.job_service.create_job(
+        "image",
+        {"workflow": "qwen_image_2_1_8gb_t2i", "prompt": "neon cat", "width": 1024, "height": 1024},
+    )
+    first = app.state.job_service.add_artifact(job["id"], "image/png", _image_bytes("PNG", (800, 600)), "first.png")
+    second = app.state.job_service.add_artifact(job["id"], "image/png", _image_bytes("PNG", (600, 800)), "second.png")
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        page1 = await client.get("/api/v1/artifacts?limit=1&offset=0", headers=headers)
+        assert page1.status_code == 200
+        assert page1.json()["has_more"] is True
+        assert page1.json()["artifacts"][0]["id"] == second["id"]
+        assert page1.json()["artifacts"][0]["prompt"] == "neon cat"
+
+        thumb = await client.get(page1.json()["artifacts"][0]["thumbnail_url"], headers=headers)
+        assert thumb.status_code == 200
+        assert thumb.headers["content-type"] == "image/webp"
+
+        imported = await client.post(f"/api/v1/artifacts/{first['id']}/import", headers=headers)
+        assert imported.status_code == 200
+        assert imported.json()["width"] == 800
+        assert imported.json()["height"] == 600
+
+
+@pytest.mark.asyncio
+async def test_library_sync_removes_deleted_files_and_skips_scan_on_paginated_offset(tmp_path, monkeypatch):
+    from app.api import public
+
+    source = tmp_path / "gallery"
+    source.mkdir()
+    keep = source / "keep.png"
+    drop = source / "drop.png"
+    keep.write_bytes(_image_bytes("PNG", (100, 100)))
+    drop.write_bytes(_image_bytes("PNG", (100, 100)))
+    libraries = SimpleNamespace(load=lambda: [SimpleNamespace(id="gallery", name="Gallery", path=str(source), enabled=True, recursive=True)])
+    app, headers = _paired_app(tmp_path, library_service=libraries)
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        initial = await client.get("/api/v1/libraries/gallery/images", headers=headers)
+        assert [img["name"] for img in initial.json()["images"]] == ["keep.png", "drop.png"] or len(initial.json()["images"]) == 2
+
+        drop.unlink()
+        refreshed = await client.get("/api/v1/libraries/gallery/images", headers=headers)
+        assert [img["name"] for img in refreshed.json()["images"]] == ["keep.png"]
+
+        def unexpected_sync(*args, **kwargs):
+            raise AssertionError("offset > 0 should not re-scan disk unless refresh=1")
+
+        monkeypatch.setattr(public, "_sync_library", unexpected_sync)
+        paged = await client.get("/api/v1/libraries/gallery/images?offset=1&limit=1", headers=headers)
+        assert paged.status_code == 200

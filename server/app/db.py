@@ -36,7 +36,10 @@ class Database:
                 CREATE TABLE IF NOT EXISTS uploads (id TEXT PRIMARY KEY, filename TEXT NOT NULL, storage_path TEXT NOT NULL, mime_type TEXT NOT NULL, size INTEGER NOT NULL, created_at REAL NOT NULL);
                 CREATE TABLE IF NOT EXISTS artifacts (id TEXT PRIMARY KEY, job_id TEXT NOT NULL, mime_type TEXT NOT NULL, storage_path TEXT NOT NULL, size INTEGER NOT NULL, created_at REAL NOT NULL, FOREIGN KEY(job_id) REFERENCES jobs(id) ON DELETE CASCADE);
                 CREATE INDEX IF NOT EXISTS idx_artifacts_created ON artifacts(created_at);
+                CREATE INDEX IF NOT EXISTS idx_artifacts_job_id ON artifacts(job_id);
+                CREATE INDEX IF NOT EXISTS idx_jobs_created ON jobs(created_at DESC);
                 CREATE TABLE IF NOT EXISTS library_images (id TEXT PRIMARY KEY, library_id TEXT NOT NULL, relative_path TEXT NOT NULL, storage_path TEXT NOT NULL, mime_type TEXT NOT NULL, size INTEGER NOT NULL, mtime REAL NOT NULL, UNIQUE(library_id, relative_path));
+                CREATE INDEX IF NOT EXISTS idx_library_images_lib_mtime ON library_images(library_id, mtime DESC, id);
                 CREATE TABLE IF NOT EXISTS library_roots (id TEXT PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL, recursive INTEGER NOT NULL, enabled INTEGER NOT NULL);
                 """
             )

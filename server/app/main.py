@@ -106,7 +106,12 @@ def _build_app(settings: Settings, health_probe: HealthProbe | None, *, admin: b
         app.state.admin_sessions = {}
         install_admin_guard(app)
         pairing_factory = lambda: PairingService(Database(Path(settings.data_dir) / "remote-comfyui.db"))
-        register_admin_routes(app, library_service or LibraryService(settings.data_dir, filesystem=filesystem), pairing_factory)
+        register_admin_routes(
+            app,
+            library_service or LibraryService(settings.data_dir, filesystem=filesystem),
+            pairing_factory,
+            public_port=settings.public_port,
+        )
         _install_admin_ui(app, static_dir)
 
     return app
