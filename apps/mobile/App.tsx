@@ -15,12 +15,12 @@ import {
   Platform,
   Pressable,
   RefreshControl,
-  SafeAreaView,
   ScrollView,
   Text,
   TextInput,
   View,
 } from "react-native";
+import { SafeAreaProvider, initialWindowMetrics, useSafeAreaInsets } from "react-native-safe-area-context";
 import { ApiError, RemoteApi, type Artifact, type GenerationJob, type Library, type LibraryImage } from "./src/api/client";
 import { LibraryCache } from "./src/domain/libraryCache";
 import { shouldRefreshArtifacts } from "./src/domain/jobRefresh";
@@ -85,6 +85,14 @@ const DEFAULT_EDIT_DRAFT: EditImageSettingsDraft = { editSizeMode: "scale", size
 const DEFAULT_T2I_DRAFT: T2IImageSettingsDraft = { ratio: "1:1", quality: 1, custom: false, width: "1024", height: "1024" };
 
 export default function App() {
+  return (
+    <SafeAreaProvider initialMetrics={initialWindowMetrics}>
+      <AppContent />
+    </SafeAreaProvider>
+  );
+}
+
+function AppContent() {
   const [pairing, setPairing] = useState<PairingDetails | null | undefined>(undefined);
   const [api, setApi] = useState<RemoteApi | null>(null);
   const [pendingDeepLink, setPendingDeepLink] = useState<DeepLinkPayload | null>(null);
@@ -158,6 +166,7 @@ function PairScreen({
   const [testing, setTesting] = useState(false);
   const [probeText, setProbeText] = useState("");
   const [error, setError] = useState("");
+  const insets = useSafeAreaInsets();
 
   useEffect(() => {
     if (!deepLink) return;
@@ -214,7 +223,7 @@ function PairScreen({
   }
 
   return (
-    <SafeAreaView style={styles.safe}>
+    <View style={[styles.safe, { paddingTop: insets.top, paddingBottom: insets.bottom }]}>
       <StatusBar style="dark" />
       <KeyboardAvoidingView behavior={Platform.OS === "ios" ? "padding" : "height"} style={styles.appShell}>
         <ScrollView contentContainerStyle={styles.centerContent} keyboardShouldPersistTaps="handled">
@@ -254,7 +263,7 @@ function PairScreen({
           </View>
         </ScrollView>
       </KeyboardAvoidingView>
-    </SafeAreaView>
+    </View>
   );
 }
 
@@ -274,6 +283,7 @@ function Workspace({
   onUnpair: () => Promise<void>;
 }) {
   const [tab, setTab] = useState<Tab>("generate");
+  const insets = useSafeAreaInsets();
   const libraryCache = useMemo(() => new LibraryCache(), [api]);
   const [librarySelectionMode, setLibrarySelectionMode] = useState(false);
   const [workflow, setWorkflow] = useState<WorkflowId>("qwen_edit_2511");
@@ -798,32 +808,34 @@ function Workspace({
         : { dot: styles.dotWarn, label: "检查中" };
 
   return (
-    <SafeAreaView style={styles.safe}>
+    <View style={styles.safe}>
       <StatusBar style="dark" />
       <View style={styles.appShell}>
-        <View style={styles.header}>
-          <View>
-            <Text style={styles.headerTitle}>Remote ComfyUI</Text>
-            <Text style={styles.headerSub}>{pairing.baseUrl}</Text>
+        <View style={[styles.headerShell, { paddingTop: insets.top }]}>
+          <View style={styles.header}>
+            <View>
+              <Text style={styles.headerTitle}>Remote ComfyUI</Text>
+              <Text style={styles.headerSub}>{pairing.baseUrl}</Text>
+            </View>
+            <Pressable
+              accessibilityLabel="服务连接状态"
+              onPress={() => {
+                void refreshHealth();
+                Alert.alert(
+                  "连接状态",
+                  healthState === "online"
+                    ? `Gateway 与 ComfyUI 均在线${comfyVersion ? `（ComfyUI ${comfyVersion}）` : ""}`
+                    : healthState === "comfy_offline"
+                      ? "Gateway 在线，但本机 ComfyUI 未响应，请先在电脑启动 ComfyUI。"
+                      : "无法连接到电脑 Gateway，请检查局域网连接或电脑服务是否运行。",
+                );
+              }}
+              style={styles.statusPill}
+            >
+              <View style={[styles.statusDot, healthMeta.dot]} />
+              <Text style={styles.statusLabel}>{healthMeta.label}</Text>
+            </Pressable>
           </View>
-          <Pressable
-            accessibilityLabel="服务连接状态"
-            onPress={() => {
-              void refreshHealth();
-              Alert.alert(
-                "连接状态",
-                healthState === "online"
-                  ? `Gateway 与 ComfyUI 均在线${comfyVersion ? `（ComfyUI ${comfyVersion}）` : ""}`
-                  : healthState === "comfy_offline"
-                    ? "Gateway 在线，但本机 ComfyUI 未响应，请先在电脑启动 ComfyUI。"
-                    : "无法连接到电脑 Gateway，请检查局域网连接或电脑服务是否运行。",
-              );
-            }}
-            style={styles.statusPill}
-          >
-            <View style={[styles.statusDot, healthMeta.dot]} />
-            <Text style={styles.statusLabel}>{healthMeta.label}</Text>
-          </Pressable>
         </View>
 
         {toast && (
@@ -931,7 +943,8 @@ function Workspace({
           </View>
         </View>
 
-        <View style={styles.tabBar}>
+        {/* 62 是 styles.tabBar 的基础高度，安全区叠加在它下面，保证内容区不被压扁。 */}
+        <View style={[styles.tabBar, { minHeight: 62 + insets.bottom, paddingBottom: insets.bottom }]}>
           {([
             ["generate", "生成"],
             ["tasks", hasActiveJobs ? `任务(${jobs.filter((j) => j.status === "queued" || j.status === "uploading" || j.status === "submitted" || j.status === "running").length})` : "任务"],
@@ -952,7 +965,7 @@ function Workspace({
           ))}
         </View>
       </View>
-    </SafeAreaView>
+    </View>
   );
 }
 
@@ -1227,6 +1240,8 @@ function ArtifactsPage({
     }
   }, [focusArtifactId, artifacts, onClearFocus]);
 
+  const insets = useSafeAreaInsets();
+
   const handleRefresh = async () => {
     setRefreshing(true);
     try { await onRefresh(); } finally { setRefreshing(false); }
@@ -1355,8 +1370,8 @@ function ArtifactsPage({
         }}
       />
 
-      <Modal visible={selected !== null} animationType="slide" onRequestClose={() => setSelected(null)}>
-        <SafeAreaView style={styles.viewer}>
+      <Modal visible={selected !== null} animationType="slide" statusBarTranslucent onRequestClose={() => setSelected(null)}>
+        <View style={[styles.viewer, { paddingTop: insets.top, paddingBottom: insets.bottom }]}>
           <View style={styles.viewerHeader}>
             <Pressable onPress={() => setSelected(null)}><Text style={styles.viewerControl}>关闭</Text></Pressable>
             {selected && (
@@ -1389,7 +1404,7 @@ function ArtifactsPage({
           {selected && !selected.mime_type.startsWith("image/") && !selected.mime_type.startsWith("video/") && (
             <Text style={styles.viewerText}>该文件暂不支持应用内预览，可保存后用其他应用打开。</Text>
           )}
-        </SafeAreaView>
+        </View>
       </Modal>
     </View>
   );
@@ -1464,6 +1479,7 @@ function LibraryPage({
   const [pickedIds, setPickedIds] = useState<string[]>([]);
   const [pickedMap, setPickedMap] = useState<Record<string, LibraryImage>>({});
   const requestId = useRef(0);
+  const insets = useSafeAreaInsets();
 
   useEffect(() => {
     if (!selectionMode) {
@@ -1731,8 +1747,8 @@ function LibraryPage({
         </View>
       )}
 
-      <Modal visible={preview !== null} animationType="slide" onRequestClose={() => setPreview(null)}>
-        <SafeAreaView style={styles.viewer}>
+      <Modal visible={preview !== null} animationType="slide" statusBarTranslucent onRequestClose={() => setPreview(null)}>
+        <View style={[styles.viewer, { paddingTop: insets.top, paddingBottom: insets.bottom }]}>
           <View style={styles.viewerHeader}>
             <Pressable onPress={() => setPreview(null)}><Text style={styles.viewerControl}>关闭</Text></Pressable>
             <Text numberOfLines={1} style={styles.viewerTitle}>{preview?.name}</Text>
@@ -1753,7 +1769,7 @@ function LibraryPage({
               source={{ uri: api.mediaUrl(preview.content_url), headers: authHeaders }}
             />
           )}
-        </SafeAreaView>
+        </View>
       </Modal>
     </View>
   );
@@ -1819,7 +1835,8 @@ function PrimaryButton({ title, onPress, disabled }: { title: string; onPress: (
 }
 
 function Centered({ children }: { children: React.ReactNode }) {
-  return <SafeAreaView style={styles.safe}><View style={styles.centerContent}>{children}</View></SafeAreaView>;
+  const insets = useSafeAreaInsets();
+  return <View style={[styles.safe, { paddingTop: insets.top, paddingBottom: insets.bottom }]}><View style={styles.centerContent}>{children}</View></View>;
 }
 
 function errorText(cause: unknown): string {

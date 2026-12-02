@@ -21,6 +21,7 @@ export const styles = StyleSheet.create({
   error: { color: "#b42318", marginTop: 8, lineHeight: 19 },
   success: { color: "#19703b", marginTop: 8 },
   appShell: { flex: 1 },
+  headerShell: { backgroundColor: "#fff" },
   header: { paddingHorizontal: 16, paddingTop: 12, paddingBottom: 10, flexDirection: "row", justifyContent: "space-between", alignItems: "center", backgroundColor: "#fff", borderBottomWidth: 1, borderBottomColor: "#e5e7eb" },
   headerTitle: { color: "#14243a", fontSize: 18, fontWeight: "800" },
   headerSub: { color: "#64748b", fontSize: 11, marginTop: 2 },

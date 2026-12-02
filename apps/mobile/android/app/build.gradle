@@ -130,6 +130,15 @@ android {
     androidResources {
         ignoreAssetsPattern '!.svn:!.git:!.ds_store:!*.scc:!CVS:!thumbs.db:!picasa.ini:!*~'
     }
+    // Windows 上仓库路径较深时，autolink 的 codegen 对象文件会超过 260 字符导致 ninja 报错。
+    // 仅在 Windows 上把 CMake 中间产物放到系统临时目录，缩短生成路径；只影响构建缓存。
+    if (System.getProperty("os.name").toLowerCase().contains("windows")) {
+        externalNativeBuild {
+            cmake {
+                buildStagingDirectory new File(System.getProperty("java.io.tmpdir"), "rc-comfyui-cxx")
+            }
+        }
+    }
 }
 
 // Apply static values from `gradle.properties` to the `android.packagingOptions`

@@ -10,7 +10,7 @@
 | Gateway | `0.0.0.0:3000` | 手机配对、任务、产物和白名单图库 API |
 | Windows 管理页 | `127.0.0.1:3001` | 本机浏览器管理目录、配对设备和服务 |
 
-Gateway 默认不会启动 ComfyUI。请先启动 ComfyUI portable，并确认 `http://127.0.0.1:8188/system_stats` 可访问。
+Gateway 默认不会启动 ComfyUI。需要连 ComfyUI 一起拉起时用下一节的一键脚本；分步启动时请先启动 ComfyUI portable，并确认 `http://127.0.0.1:8188/system_stats` 可访问。
 
 ## 环境准备
 
@@ -35,7 +35,43 @@ npm run build
 Pop-Location
 ```
 
+## 一键启动（ComfyUI + Gateway + 管理页）
+
+`scripts\start-all.ps1` 把三者合成一次启动：先起 ComfyUI，等 `/system_stats` 可访问，再起 Gateway，最后起管理页。
+
+```powershell
+.\scripts\start-all.ps1
+```
+
+- ComfyUI 用 portable 里的 `python_embeded\python.exe` 启动，显式带 `--listen 127.0.0.1`，不会因为默认值变化而暴露到局域网。
+- 已经在运行的服务直接复用，不重复启动；端口被别的程序占用时会明确提示。
+- 启动前会检查上次记录的进程：如果进程还在、端口却已不再监听（换 Wi-Fi、休眠唤醒后常见），会先把这类失效进程清掉再拉起，避免手机端一直显示“连接已断开”。
+- 日志按服务分别写入 `data\logs\comfyui.*.log`、`gateway.*.log`、`admin.*.log`。
+- 启动完成后打印手机要填的局域网地址，并自动打开管理页。
+
+常用参数：
+
+| 参数 | 作用 |
+| --- | --- |
+| `-ComfyUiDir "E:\ComfyUI_windows_portable"` | ComfyUI portable 不在默认路径时指定 |
+| `-NoComfyUI` | 只启动 Gateway 和管理页，ComfyUI 自己另外管 |
+| `-PublicPort 3000` / `-AdminPort 3001` | 改监听端口 |
+| `-DataDir "D:\RemoteComfyUI\data"` | 改数据与日志目录 |
+| `-StartupTimeoutSec 300` | ComfyUI 冷启动的等待上限 |
+| `-NoBrowser` | 不自动打开管理页 |
+| `-Stop` | 停止上一次 `start-all.ps1` 启动的进程 |
+
+停止：在启动窗口按 `Ctrl+C`，或另开窗口执行：
+
+```powershell
+.\scripts\start-all.ps1 -Stop
+```
+
+直接关闭窗口不会结束已启动的服务（它们各自是独立进程），需要用 `-Stop` 收尾。
+
 ## 启动服务
+
+分步启动（ComfyUI 已在别处运行时用这两个脚本）：
 
 从任意当前目录执行，脚本都会根据自身位置解析项目根目录：
 
@@ -128,6 +164,8 @@ Pop-Location
 
 直接安装到手机测试时请使用 `apps/mobile/android/app/build/outputs/apk/release/app-release.apk`。`app-debug.apk` 需要 Metro，脱离开发环境会显示 `Unable to load script`。源码变更后需重新运行 `apps/mobile/android/gradlew.bat assembleRelease`，旧 APK 不会自动更新。
 
+Windows 上仓库路径较深，native 模块的 codegen 中间文件会超过 260 字符导致 ninja 报错，因此 `android/app/build.gradle` 把 CMake 暂存目录指到了 `%TEMP%\rc-comfyui-cxx`。删除该目录只会触发一次完整重编译，不影响 APK 产物。
+
 ## 局域网防火墙
 
 只允许 Windows 防火墙在“专用网络”放行 TCP 3000。不要放行 TCP 3001 或 8188。示例（需要管理员 PowerShell）：
@@ -157,7 +195,7 @@ New-NetFirewallRule `
 .\scripts\install-autostart.ps1 -ProjectRoot (Get-Location).Path -Remove
 ```
 
-自动启动脚本不会启动 ComfyUI；ComfyUI 必须由 portable 启动方式或已有的 Windows 任务单独管理。登录任务使用当前用户的 Python 和项目路径，迁移项目或 Python 后应先卸载再重新安装。
+自动启动脚本不会启动 ComfyUI；ComfyUI 必须由 portable 启动方式或已有的 Windows 任务单独管理。若希望登录时连 ComfyUI 一起拉起，把计划任务或快捷方式的启动命令指向 `scripts\start-all.ps1`。登录任务使用当前用户的 Python 和项目路径，迁移项目或 Python 后应先卸载再重新安装。
 
 ## 验证命令
 

@@ -36,3 +36,21 @@ def test_scripts_do_not_launch_comfyui_or_forward_the_admin_listener():
         assert "comfyui_windows_portable" not in script
         assert "--listen" not in script
         assert "3001" not in script or name == "start-admin.ps1"
+
+
+def test_start_all_script_pins_comfyui_to_loopback_and_waits_for_readiness():
+    script = (ROOT / "scripts" / "start-all.ps1").read_text(encoding="utf-8")
+    assert "$PSScriptRoot" in script
+    assert "Resolve-Path" in script
+    # 三件套由同一个脚本按序拉起，且复用各服务自己的 app 工厂。
+    assert "create_public_app" in script
+    assert "create_admin_app" in script
+    # ComfyUI 必须显式钉在 loopback，不能退化成 --listen 的全网卡形式。
+    assert '"--listen", "127.0.0.1"' in script
+    assert "0.0.0.0,::" not in script
+    assert 'REMOTE_COMFYUI_COMFYUI_URL' in script
+    # 管理页监听器只能是 loopback。
+    assert '$adminHost = "127.0.0.1"' in script
+    # 启动前必须确认 ComfyUI 就绪，并提供停止入口。
+    assert "system_stats" in script
+    assert "if ($Stop)" in script
