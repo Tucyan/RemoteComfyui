@@ -25,6 +25,8 @@ import {
   remapPictureTokensOnRemove,
   normalizeGatewayUrl,
   parsePairingDeepLink,
+  defaultDeviceName,
+  resolvePairingDeviceName,
   formatVideoDuration,
   isValidVideoFrames,
   formatJobStatus,
@@ -180,14 +182,25 @@ describe("mobile generation draft", () => {
     expect(remapPictureTokensOnRemove("keep <Picture 1>", 0, 0)).toBe("keep");
   });
 
-  it("parses pairing deep links, normalizes gateway URLs, and formats status and video duration", () => {
+  it("parses pairing deep links, normalizes gateway URLs, resolves default device names, and formats status and video duration", () => {
     expect(normalizeGatewayUrl(" 192.168.1.20:3000/ ")).toBe("http://192.168.1.20:3000");
     expect(parsePairingDeepLink("remote-comfyui://pair?url=http%3A%2F%2F192.168.1.20%3A3000&code=654321")).toEqual({
       baseUrl: "http://192.168.1.20:3000",
       code: "654321",
     });
+    expect(parsePairingDeepLink("remote-comfyui://pair?url=http%3A%2F%2F192.168.1.20%3A3000&code=654321&name=%E6%88%91%E7%9A%84%E6%89%8B%E6%9C%BA")).toEqual({
+      baseUrl: "http://192.168.1.20:3000",
+      code: "654321",
+      deviceName: "我的手机",
+    });
     expect(parsePairingDeepLink("remote-comfyui://pair?url=bad")).toEqual({ baseUrl: "http://bad" });
     expect(parsePairingDeepLink("https://example.com")).toBeNull();
+    expect(defaultDeviceName({ OS: "android", constants: { Brand: "google", Model: "Pixel 9" } })).toBe("Google Pixel 9");
+    expect(defaultDeviceName({ OS: "android", constants: { Brand: "Xiaomi", Model: "Xiaomi 14" } })).toBe("Xiaomi 14");
+    expect(defaultDeviceName({ OS: "android", constants: {} })).toBe("Android 手机");
+    expect(defaultDeviceName({ OS: "ios", constants: {} })).toBe("iPhone");
+    expect(resolvePairingDeviceName(["", "  客厅手机  ", "备用"], "Android 手机")).toBe("客厅手机");
+    expect(resolvePairingDeviceName([undefined, "   "], "Google Pixel 9")).toBe("Google Pixel 9");
     expect(isValidVideoFrames(124)).toBe(true);
     expect(isValidVideoFrames(100)).toBe(false);
     expect(formatVideoDuration(124)).toBe("约 5.2 秒");

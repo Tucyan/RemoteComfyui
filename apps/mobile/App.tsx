@@ -27,6 +27,7 @@ import { shouldRefreshArtifacts } from "./src/domain/jobRefresh";
 import { downloadAndSaveOrShare } from "./src/domain/media";
 import { ReferenceImageStrip, type ReferenceItem } from "./src/components/ReferenceImageStrip";
 import { ImageSettings, type EditImageSettingsDraft, type T2IImageSettingsDraft } from "./src/components/ImageSettings";
+import { QrScannerModal } from "./src/components/QrScannerModal";
 import { VideoSettings, type VideoDraft } from "./src/components/VideoSettings";
 import { WorkflowPicker } from "./src/components/WorkflowPicker";
 import { ZoomableImage } from "./src/components/ZoomableImage";
@@ -34,11 +35,13 @@ import { libraryReferenceSources, phoneReferenceSources } from "./src/domain/ref
 import {
   insertPictureToken,
   calculateVideoDimensions,
+  defaultDeviceName,
   formatElapsed,
   formatJobStatus,
   formatVideoDuration,
   normalizeGatewayUrl,
   parsePairingDeepLink,
+  resolvePairingDeviceName,
   remapPictureTokensOnMove,
   remapPictureTokensOnRemove,
   updateWorkflowPrompt,
@@ -53,6 +56,7 @@ import {
   calculateImageDimensions,
   normalizeImageDimensions,
   WORKFLOW_DESCRIPTORS,
+  type PairingDeepLink,
   type WorkflowId,
 } from "./src/domain/draft";
 import { DraftStore, serializeReferences, type SavedReference } from "./src/storage/drafts";
@@ -63,7 +67,7 @@ type Tab = "generate" | "tasks" | "artifacts" | "library" | "settings";
 type Ref = ReferenceItem & { assetId: string };
 type HealthState = "checking" | "online" | "comfy_offline" | "gateway_offline";
 type Toast = { kind: "success" | "info" | "error"; text: string };
-type DeepLinkPayload = { baseUrl?: string; code?: string };
+type DeepLinkPayload = PairingDeepLink;
 
 const pairingStore = new PairingStore();
 const draftStore = new DraftStore();
@@ -159,23 +163,77 @@ function PairScreen({
   onConsumeDeepLink: () => void;
   onPaired: (details: PairingDetails) => Promise<void>;
 }) {
+  const fallbackDeviceName = useMemo(() => defaultDeviceName(Platform), []);
   const [baseUrl, setBaseUrl] = useState("http://");
   const [code, setCode] = useState("");
-  const [deviceName, setDeviceName] = useState("Android 手机");
+  const [deviceName, setDeviceName] = useState(fallbackDeviceName);
   const [busy, setBusy] = useState(false);
   const [testing, setTesting] = useState(false);
+  const [scannerOpen, setScannerOpen] = useState(false);
   const [probeText, setProbeText] = useState("");
   const [error, setError] = useState("");
   const insets = useSafeAreaInsets();
+  const pairingInFlightRef = useRef(false);
+  const autoPairedKeyRef = useRef<string | null>(null);
+
+  const performPair = useCallback(async (rawUrl: string, rawCode: string, rawName: string) => {
+    if (pairingInFlightRef.current) return;
+    setError("");
+    const normalized = normalizeGatewayUrl(rawUrl);
+    const trimmedCode = rawCode.trim();
+    if (!/^https?:\/\/[^\s]+$/i.test(normalized) || !/^\d{6}$/.test(trimmedCode)) {
+      setError("请输入有效的 Gateway 地址和 6 位数字配对码");
+      return;
+    }
+    const resolvedName = resolvePairingDeviceName([rawName], fallbackDeviceName);
+    setBaseUrl(normalized);
+    setCode(trimmedCode);
+    setDeviceName(resolvedName);
+    pairingInFlightRef.current = true;
+    setBusy(true);
+    try {
+      const result = await new RemoteApi(normalized).pair(trimmedCode, resolvedName);
+      await onPaired({ baseUrl: normalized, token: result.token, deviceName: resolvedName });
+    } catch (cause) {
+      setProbeText("");
+      setError(cause instanceof Error ? cause.message : "配对失败，请检查地址和配对码");
+    } finally {
+      pairingInFlightRef.current = false;
+      setBusy(false);
+    }
+  }, [fallbackDeviceName, onPaired]);
+
+  const applyPairingPayload = useCallback((payload: PairingDeepLink, sourceLabel: string) => {
+    const nextUrl = payload.baseUrl ?? "";
+    const nextCode = payload.code ?? "";
+    const nextName = resolvePairingDeviceName([payload.deviceName, deviceName], fallbackDeviceName);
+    if (nextUrl) setBaseUrl(nextUrl);
+    if (nextCode) setCode(nextCode);
+    setDeviceName(nextName);
+    setError("");
+
+    if (nextUrl && nextCode) {
+      setProbeText(`${sourceLabel}成功，已写入地址（${nextUrl}）与设备名（${nextName}），正在自动绑定...`);
+      void performPair(nextUrl, nextCode, nextName);
+      return;
+    }
+    if (nextUrl) {
+      setProbeText(`${sourceLabel}已自动写入 Gateway 地址，请补充 6 位配对码后绑定`);
+      return;
+    }
+    if (nextCode) {
+      setProbeText(`${sourceLabel}已填入配对码，请填写 Gateway 地址后绑定`);
+    }
+  }, [deviceName, fallbackDeviceName, performPair]);
 
   useEffect(() => {
     if (!deepLink) return;
-    if (deepLink.baseUrl) setBaseUrl(deepLink.baseUrl);
-    if (deepLink.code) setCode(deepLink.code);
-    setError("");
-    setProbeText(deepLink.baseUrl && deepLink.code ? "已从配对链接填入地址和配对码，点击“配对并进入”即可完成连接" : "");
     onConsumeDeepLink();
-  }, [deepLink, onConsumeDeepLink]);
+    const key = `${deepLink.baseUrl ?? ""}|${deepLink.code ?? ""}|${deepLink.deviceName ?? ""}`;
+    if (autoPairedKeyRef.current === key) return;
+    autoPairedKeyRef.current = key;
+    applyPairingPayload(deepLink, "配对链接");
+  }, [applyPairingPayload, deepLink, onConsumeDeepLink]);
 
   async function testConnection() {
     setError("");
@@ -202,24 +260,8 @@ function PairScreen({
     }
   }
 
-  async function pair() {
-    setError("");
-    const normalized = normalizeGatewayUrl(baseUrl);
-    if (!/^https?:\/\/[^\s]+$/i.test(normalized) || !/^\d{6}$/.test(code.trim())) {
-      setError("请输入有效的 Gateway 地址和 6 位数字配对码");
-      return;
-    }
-    setBaseUrl(normalized);
-    setBusy(true);
-    try {
-      const name = deviceName.trim() || "Android 手机";
-      const result = await new RemoteApi(normalized).pair(code.trim(), name);
-      await onPaired({ baseUrl: normalized, token: result.token, deviceName: name });
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "配对失败，请检查地址和配对码");
-    } finally {
-      setBusy(false);
-    }
+  function pair() {
+    void performPair(baseUrl, code, deviceName);
   }
 
   return (
@@ -230,6 +272,21 @@ function PairScreen({
           <View style={styles.pairPanel}>
             <Text style={styles.brand}>Remote ComfyUI</Text>
             <Text style={styles.subtitle}>连接电脑上的固定工作流</Text>
+            <Pressable
+              disabled={busy}
+              onPress={() => {
+                setError("");
+                setScannerOpen(true);
+              }}
+              style={[styles.scanButton, busy && styles.disabled]}
+            >
+              <Text style={styles.scanButtonText}>{busy ? "正在自动绑定..." : "扫码全自动绑定"}</Text>
+            </Pressable>
+            <View style={styles.dividerRow}>
+              <View style={styles.dividerLine} />
+              <Text style={styles.dividerText}>或手动输入地址与配对码</Text>
+              <View style={styles.dividerLine} />
+            </View>
             <Text style={styles.fieldLabel}>Gateway 地址</Text>
             <TextInput
               autoCapitalize="none"
@@ -254,15 +311,33 @@ function PairScreen({
               style={styles.input}
             />
             <Text style={styles.fieldLabel}>设备名称</Text>
-            <TextInput value={deviceName} onChangeText={setDeviceName} style={styles.input} />
+            <TextInput
+              value={deviceName}
+              onChangeText={setDeviceName}
+              placeholder={fallbackDeviceName}
+              style={styles.input}
+            />
             {error ? <Text style={styles.error}>{error}</Text> : null}
             <PrimaryButton title={busy ? "配对中..." : "配对并进入"} onPress={pair} disabled={busy} />
             <Text style={styles.hint}>
-              手机和电脑需处于同一局域网。可在电脑管理页直接扫码自动填写地址与配对码；Android 模拟器可使用 adb reverse 后填写 127.0.0.1:3000。
+              手机和电脑需处于同一局域网。点击上方「扫码全自动绑定」扫描电脑管理页二维码，即可自动写入 IP、默认设备名并完成配对；Android 模拟器可使用 adb reverse 后填写 127.0.0.1:3000。
             </Text>
           </View>
         </ScrollView>
       </KeyboardAvoidingView>
+      <QrScannerModal
+        visible={scannerOpen}
+        onClose={() => setScannerOpen(false)}
+        onScanned={(rawData) => {
+          const parsed = parsePairingDeepLink(rawData);
+          if (!parsed || (!parsed.baseUrl && !parsed.code)) {
+            return { ok: false, message: "未识别的二维码，请扫描电脑管理页的配对二维码" };
+          }
+          setScannerOpen(false);
+          applyPairingPayload(parsed, "扫码");
+          return { ok: true };
+        }}
+      />
     </View>
   );
 }
@@ -415,6 +490,7 @@ function Workspace({
     if (!deepLink) return;
     const targetUrl = deepLink.baseUrl;
     const targetCode = deepLink.code;
+    const targetName = resolvePairingDeviceName([deepLink.deviceName, pairing.deviceName], defaultDeviceName(Platform));
     onConsumeDeepLink();
     if (!targetCode) return;
     Alert.alert(
@@ -426,8 +502,8 @@ function Workspace({
           text: "重新配对",
           onPress: () => {
             const urlToUse = targetUrl || pairing.baseUrl;
-            void new RemoteApi(urlToUse).pair(targetCode, pairing.deviceName)
-              .then((res) => onReplacePairing({ baseUrl: urlToUse, token: res.token, deviceName: pairing.deviceName }))
+            void new RemoteApi(urlToUse).pair(targetCode, targetName)
+              .then((res) => onReplacePairing({ baseUrl: urlToUse, token: res.token, deviceName: targetName }))
               .then(() => showToast("success", "已切换并完成重新配对"))
               .catch((cause) => showToast("error", errorText(cause)));
           },
@@ -937,6 +1013,8 @@ function Workspace({
                 healthState={healthState}
                 comfyVersion={comfyVersion}
                 onRefreshHealth={refreshHealth}
+                onReplacePairing={onReplacePairing}
+                onToast={showToast}
                 onUnpair={onUnpair}
               />
             </ScrollView>
@@ -1780,15 +1858,21 @@ function SettingsPage({
   healthState,
   comfyVersion,
   onRefreshHealth,
+  onReplacePairing,
+  onToast,
   onUnpair,
 }: {
   pairing: PairingDetails;
   healthState: HealthState;
   comfyVersion: string | null;
   onRefreshHealth: () => Promise<void>;
+  onReplacePairing: (details: PairingDetails) => Promise<void>;
+  onToast: (kind: Toast["kind"], text: string) => void;
   onUnpair: () => Promise<void>;
 }) {
   const [checking, setChecking] = useState(false);
+  const [scannerOpen, setScannerOpen] = useState(false);
+  const [repairBusy, setRepairBusy] = useState(false);
   const recheck = async () => {
     setChecking(true);
     try { await onRefreshHealth(); } finally { setChecking(false); }
@@ -1812,8 +1896,11 @@ function SettingsPage({
                 ? "无法连接到电脑 Gateway"
                 : "检查中..."}
         </Text>
-        <Pressable disabled={checking} onPress={() => void recheck()} style={[styles.secondaryWideButton, checking && styles.disabled]}>
+        <Pressable disabled={checking || repairBusy} onPress={() => void recheck()} style={[styles.secondaryWideButton, (checking || repairBusy) && styles.disabled]}>
           <Text style={styles.secondaryWideText}>{checking ? "正在检查..." : "重新检测连接"}</Text>
+        </Pressable>
+        <Pressable disabled={repairBusy} onPress={() => setScannerOpen(true)} style={[styles.secondaryWideButton, repairBusy && styles.disabled]}>
+          <Text style={styles.secondaryWideText}>{repairBusy ? "正在重新绑定..." : "扫码切换 / 重新绑定"}</Text>
         </Pressable>
       </View>
       <Pressable
@@ -1822,6 +1909,30 @@ function SettingsPage({
       >
         <Text style={styles.dangerText}>解除配对</Text>
       </Pressable>
+      <QrScannerModal
+        visible={scannerOpen}
+        onClose={() => setScannerOpen(false)}
+        onScanned={async (rawData) => {
+          const parsed = parsePairingDeepLink(rawData);
+          if (!parsed?.code) {
+            return { ok: false, message: "未识别的配对二维码，请重新扫描电脑管理页二维码" };
+          }
+          const targetUrl = parsed.baseUrl || pairing.baseUrl;
+          const targetName = resolvePairingDeviceName([parsed.deviceName, pairing.deviceName], defaultDeviceName(Platform));
+          setRepairBusy(true);
+          try {
+            const res = await new RemoteApi(targetUrl).pair(parsed.code, targetName);
+            await onReplacePairing({ baseUrl: targetUrl, token: res.token, deviceName: targetName });
+            setScannerOpen(false);
+            onToast("success", `已自动绑定 ${targetUrl}`);
+            return { ok: true };
+          } catch (cause) {
+            return { ok: false, message: errorText(cause) };
+          } finally {
+            setRepairBusy(false);
+          }
+        }}
+      />
     </View>
   );
 }

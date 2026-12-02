@@ -231,18 +231,60 @@ export function normalizeGatewayUrl(raw: string): string {
   return /^https?:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
 }
 
-export function parsePairingDeepLink(rawUrl: string): { baseUrl?: string; code?: string } | null {
+export type PairingDeepLink = {
+  baseUrl?: string;
+  code?: string;
+  deviceName?: string;
+};
+
+export function defaultDeviceName(platform: { OS?: string; constants?: Record<string, unknown> }): string {
+  if (platform.OS === "android") {
+    const brand = typeof platform.constants?.Brand === "string" ? platform.constants.Brand.trim() : "";
+    const model = typeof platform.constants?.Model === "string" ? platform.constants.Model.trim() : "";
+    const validBrand = brand && brand.toLowerCase() !== "unknown" ? brand : "";
+    const validModel = model && model.toLowerCase() !== "unknown" ? model : "";
+    if (validModel) {
+      if (validBrand && !validModel.toLowerCase().startsWith(validBrand.toLowerCase())) {
+        const label = validBrand.charAt(0).toUpperCase() + validBrand.slice(1);
+        return `${label} ${validModel}`.slice(0, 120);
+      }
+      return validModel.slice(0, 120);
+    }
+    if (validBrand) {
+      return (validBrand.charAt(0).toUpperCase() + validBrand.slice(1)).slice(0, 120);
+    }
+    return "Android 手机";
+  }
+  if (platform.OS === "ios") return "iPhone";
+  return "Android 手机";
+}
+
+export function resolvePairingDeviceName(candidates: Array<string | null | undefined>, fallback: string): string {
+  for (const candidate of candidates) {
+    const trimmed = candidate?.trim();
+    if (trimmed) return trimmed.slice(0, 120);
+  }
+  return fallback.trim().slice(0, 120) || "Android 手机";
+}
+
+export function parsePairingDeepLink(rawUrl: string): PairingDeepLink | null {
   try {
-    const parsed = new URL(rawUrl);
+    const parsed = new URL(rawUrl.trim());
     if (parsed.protocol !== "remote-comfyui:" || (parsed.hostname !== "pair" && parsed.pathname !== "//pair" && parsed.pathname !== "/pair")) {
       return null;
     }
     const rawGateway = parsed.searchParams.get("url")?.trim();
     const rawCode = parsed.searchParams.get("code")?.trim();
+    const rawName = parsed.searchParams.get("name")?.trim();
     const baseUrl = rawGateway ? normalizeGatewayUrl(rawGateway) : undefined;
     const code = rawCode && /^\d{6}$/.test(rawCode) ? rawCode : undefined;
+    const deviceName = rawName ? rawName.slice(0, 120) : undefined;
     if (!baseUrl && !code) return null;
-    return { ...(baseUrl ? { baseUrl } : {}), ...(code ? { code } : {}) };
+    return {
+      ...(baseUrl ? { baseUrl } : {}),
+      ...(code ? { code } : {}),
+      ...(deviceName ? { deviceName } : {}),
+    };
   } catch {
     return null;
   }

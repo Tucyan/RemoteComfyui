@@ -15,6 +15,7 @@
       "usesCleartextTraffic": true
     },
     "plugins": [
+      "expo-camera",
       "expo-image-picker",
       "expo-secure-store",
       "expo-video"

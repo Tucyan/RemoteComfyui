@@ -199,12 +199,14 @@ describe("AdminApp", () => {
     await waitFor(() => expect(fetch).toHaveBeenCalledWith("/admin/api/libraries/pictures-2", expect.objectContaining({ method: "DELETE", headers: expect.objectContaining({ "x-csrf-token": "csrf-123" }) })));
   });
 
-  it("shows LAN url, QR pairing code, and confirms before revoking a device", async () => {
+  it("shows LAN url, QR pairing code, optional device name, and confirms before revoking a device", async () => {
     render(<AdminApp />);
     expect(await screen.findByText("http://192.168.1.20:3000")).toBeInTheDocument();
+    await userEvent.type(screen.getByLabelText("扫码设备名称"), "主力手机");
     await userEvent.click(screen.getByRole("button", { name: "生成配对码" }));
     expect(await screen.findByText("123456")).toBeInTheDocument();
     expect(screen.getByLabelText("手机扫码配对二维码")).toBeInTheDocument();
+    expect(screen.getByText(/设备名「主力手机」/)).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "撤销" }));
     expect(screen.getByRole("dialog", { name: "确认撤销设备" })).toBeInTheDocument();
   });
