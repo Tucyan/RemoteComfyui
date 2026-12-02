@@ -2,7 +2,7 @@
   "expo": {
     "name": "Remote ComfyUI",
     "slug": "remote-comfyui-mobile",
-    "version": "0.1.0",
+    "version": "0.1.1",
     "icon": "./assets/icon.png",
     "orientation": "portrait",
     "scheme": "remote-comfyui",
@@ -12,7 +12,8 @@
         "backgroundColor": "#101827"
       },
       "package": "com.remotecomfyui.mobile",
-      "usesCleartextTraffic": true
+      "usesCleartextTraffic": true,
+      "versionCode": 2
     },
     "plugins": [
       "expo-camera",
