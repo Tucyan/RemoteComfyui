@@ -56,28 +56,29 @@ function Write-Detail {
 
 function Test-HttpReady {
     param([string]$Url, [int]$TimeoutSec = 3)
-    # 用裸 TCP 发一个 HTTP 头，避免 Invoke-WebRequest 受 HTTP_PROXY 影响把 loopback 探活也代理出去。
-    $uri = [Uri]$Url
-    $port = $uri.Port
-    if ($port -le 0) { $port = 80 }
-    $client = New-Object System.Net.Sockets.TcpClient
+    # 本机探活不使用环境代理；HttpWebRequest 也会为 HTTPS 正确协商 TLS。
+    $response = $null
     try {
-        $connect = $client.BeginConnect($uri.Host, $port, $null, $null)
-        if (-not $connect.AsyncWaitHandle.WaitOne($TimeoutSec * 1000)) { return $false }
-        $client.EndConnect($connect)
-        $client.ReceiveTimeout = $TimeoutSec * 1000
-        $stream = $client.GetStream()
-        $payload = "GET $($uri.PathAndQuery) HTTP/1.1`r`nHost: $($uri.Host)`r`nConnection: close`r`n`r`n"
-        $buffer = [System.Text.Encoding]::ASCII.GetBytes($payload)
-        $stream.Write($buffer, 0, $buffer.Length)
-        $stream.Flush()
-        $reader = New-Object System.IO.StreamReader($stream, [System.Text.Encoding]::ASCII)
-        $statusLine = $reader.ReadLine()
-        return ($statusLine -match '^HTTP/\d\.\d\s+(\d{3})')
+        $request = [System.Net.HttpWebRequest]::Create($Url)
+        $request.Proxy = $null
+        $request.Timeout = $TimeoutSec * 1000
+        $request.ReadWriteTimeout = $TimeoutSec * 1000
+        $request.AllowAutoRedirect = $false
+        $response = $request.GetResponse()
+        $status = [int]$response.StatusCode
+        return ($status -ge 200 -and $status -lt 300)
     } catch {
+        $exception = $_.Exception
+        while ($null -ne $exception) {
+            if ($exception -is [System.Net.WebException] -and $null -ne $exception.Response) {
+                $exception.Response.Close()
+                break
+            }
+            $exception = $exception.InnerException
+        }
         return $false
     } finally {
-        $client.Close()
+        if ($null -ne $response) { $response.Close() }
     }
 }
 
@@ -201,6 +202,62 @@ function Save-RunState {
     $State | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $Path -Encoding UTF8
 }
 
+function Save-OrRemove-RunState {
+    param($State, [string]$Path)
+    if ($State.comfyui -or $State.gateway -or $State.admin) {
+        Save-RunState -State $State -Path $Path
+    } else {
+        Remove-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Get-ProcessIdentity {
+    param($Process)
+    try {
+        # 先打开该进程实例的句柄，再读取 CIM 信息，避免 PID 被重用后停止新进程。
+        $handle = $Process.Handle
+        if (-not $handle) { return $null }
+        $info = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $($Process.Id)" -ErrorAction Stop
+        if (-not $info -or -not $info.CreationDate -or
+            [string]::IsNullOrWhiteSpace($info.ExecutablePath) -or
+            [string]::IsNullOrWhiteSpace($info.CommandLine)) { return $null }
+        $created = $info.CreationDate.ToUniversalTime()
+        if ([Math]::Abs(($Process.StartTime.ToUniversalTime() - $created).TotalMilliseconds) -ge 1) { return $null }
+        return @{
+            pid = $Process.Id
+            creationTime = $created.ToString('o')
+            executablePath = $info.ExecutablePath
+            commandLine = $info.CommandLine
+        }
+    } catch { return $null }
+}
+
+function Get-VerifiedProcess {
+    param($Record)
+    try {
+        if (-not $Record -or -not $Record.pid -or
+            [string]::IsNullOrWhiteSpace($Record.creationTime) -or
+            [string]::IsNullOrWhiteSpace($Record.executablePath) -or
+            [string]::IsNullOrWhiteSpace($Record.commandLine)) { return $null }
+        $process = Get-Process -Id ([int]$Record.pid) -ErrorAction Stop
+        $current = Get-ProcessIdentity -Process $process
+        if (-not $current -or $current.creationTime -cne $Record.creationTime -or
+            $current.executablePath -ine $Record.executablePath -or
+            $current.commandLine -cne $Record.commandLine) { return $null }
+        return $process
+    } catch { return $null }
+}
+
+function Stop-ManagedProcess {
+    param($Record)
+    $process = Get-VerifiedProcess -Record $Record
+    if (-not $process) { return $false }
+    try {
+        Stop-Process -InputObject $process -Force -ErrorAction Stop
+        return $true
+    } catch { return $false }
+}
+
 function Restore-RunState {
     # 网络切换（换 Wi-Fi、休眠唤醒、VPN 拉起）会让 uvicorn 的监听 socket 失效：
     # 进程还在，端口却不再监听，手机端表现为“连接已断开”。这里把这类僵尸进程清掉。
@@ -217,26 +274,28 @@ function Restore-RunState {
             @{ Key = "gateway"; Name = "Gateway"; Port = $GatewayPort },
             @{ Key = "admin"; Name = "管理页"; Port = $AdminPort }
         )) {
-        $recordedId = $previous.($target.Key)
-        if (-not $recordedId) { continue }
-        $process = Get-Process -Id $recordedId -ErrorAction SilentlyContinue
+        $record = $previous.($target.Key)
+        if (-not $record) { continue }
+        # 无法验证的记录仍保留供以后重试，但不能用于停止进程。
+        $State[$target.Key] = $record
+        $process = Get-VerifiedProcess -Record $record
         if (-not $process) { continue }
         if (Test-PortOpen -Port $target.Port) {
             # 仍在正常监听：保留记录，交给后面的复用逻辑。
-            $State[$target.Key] = $recordedId
+            $State[$target.Key] = $record
             continue
         }
         $age = 0
         try { $age = ((Get-Date) - $process.StartTime).TotalSeconds } catch { $age = 0 }
         if ($age -lt 90) {
             # 可能还在冷启动（ComfyUI 加载模型），先不动它。
-            $State[$target.Key] = $recordedId
+            $State[$target.Key] = $record
             continue
         }
-        Write-Detail "清理失效进程 $($target.Name) (PID $recordedId)：端口 $($target.Port) 已不再监听。" "Yellow"
-        Stop-Process -Id $recordedId -Force -ErrorAction SilentlyContinue
+        Write-Detail "清理失效进程 $($target.Name) (PID $($record.pid))：端口 $($target.Port) 已不再监听。" "Yellow"
+        if (Stop-ManagedProcess -Record $record) { $State[$target.Key] = $null }
     }
-    Save-RunState -State $State -Path $Path
+    Save-OrRemove-RunState -State $State -Path $Path
 }
 
 # ---------------------------------------------------------------- 参数校验
@@ -291,21 +350,21 @@ if ($Stop) {
         exit 0
     }
     $recorded = Get-Content -LiteralPath $statePath -Raw -Encoding UTF8 | ConvertFrom-Json
+    $remaining = @{ comfyui = $recorded.comfyui; gateway = $recorded.gateway; admin = $recorded.admin }
     foreach ($entry in @(
-            @{ Name = "ComfyUI"; Id = $recorded.comfyui },
-            @{ Name = "Gateway"; Id = $recorded.gateway },
-            @{ Name = "Admin"; Id = $recorded.admin }
+            @{ Name = "ComfyUI"; Key = "comfyui"; Record = $recorded.comfyui },
+            @{ Name = "Gateway"; Key = "gateway"; Record = $recorded.gateway },
+            @{ Name = "Admin"; Key = "admin"; Record = $recorded.admin }
         )) {
-        if (-not $entry.Id) { continue }
-        $target = Get-Process -Id $entry.Id -ErrorAction SilentlyContinue
-        if ($target) {
-            Stop-Process -Id $entry.Id -Force -ErrorAction SilentlyContinue
-            Write-Host "已停止 $($entry.Name) (PID $($entry.Id))"
+        if (-not $entry.Record) { continue }
+        if (Stop-ManagedProcess -Record $entry.Record) {
+            $remaining[$entry.Key] = $null
+            Write-Host "已停止 $($entry.Name) (PID $($entry.Record.pid))"
         } else {
-            Write-Host "$($entry.Name) 已不在运行 (PID $($entry.Id))"
+            Write-Host "$($entry.Name) 未停止：进程不存在、身份无法验证或停止失败。"
         }
     }
-    Remove-Item -LiteralPath $statePath -Force -ErrorAction SilentlyContinue
+    Save-OrRemove-RunState -State $remaining -Path $statePath
     exit 0
 }
 
@@ -324,6 +383,8 @@ $comfyBase = $ComfyUiUrl.TrimEnd('/')
 $adminUrl = "http://${adminHost}:${AdminPort}/admin"
 
 $started = New-Object System.Collections.ArrayList
+$startedIdentities = @{}
+$startedKeys = @{}
 $runState = @{ comfyui = $null; gateway = $null; admin = $null }
 
 Restore-RunState -State $runState -Path $statePath -ComfyPort $comfyPort -GatewayPort $PublicPort -AdminPort $AdminPort
@@ -368,7 +429,9 @@ try {
         $comfyProcess = Start-ManagedProcess -Name "comfyui" -FilePath $comfyPython `
             -ArgumentList $comfyArguments -WorkingDirectory $ComfyUiDir -LogDirectory $logDir
         [void]$started.Add($comfyProcess)
-        $runState.comfyui = $comfyProcess.Id
+        $runState.comfyui = Get-ProcessIdentity -Process $comfyProcess
+        $startedIdentities[$comfyProcess.Id] = $runState.comfyui
+        $startedKeys[$comfyProcess.Id] = "comfyui"
         Save-RunState -State $runState -Path $statePath
         if (-not (Wait-ServiceReady -Label "ComfyUI" -Url "$comfyBase/system_stats" `
                     -TimeoutSec $StartupTimeoutSec -Process $comfyProcess `
@@ -395,7 +458,9 @@ try {
         $gatewayProcess = Start-ManagedProcess -Name "gateway" -FilePath $PythonExe `
             -ArgumentList $gatewayArguments -WorkingDirectory $ProjectRoot -LogDirectory $logDir
         [void]$started.Add($gatewayProcess)
-        $runState.gateway = $gatewayProcess.Id
+        $runState.gateway = Get-ProcessIdentity -Process $gatewayProcess
+        $startedIdentities[$gatewayProcess.Id] = $runState.gateway
+        $startedKeys[$gatewayProcess.Id] = "gateway"
         Save-RunState -State $runState -Path $statePath
         if (-not (Wait-ServiceReady -Label "Gateway" -Port $PublicPort `
                     -TimeoutSec 60 -Process $gatewayProcess `
@@ -426,7 +491,9 @@ try {
         $adminProcess = Start-ManagedProcess -Name "admin" -FilePath $PythonExe `
             -ArgumentList $adminArguments -WorkingDirectory $ProjectRoot -LogDirectory $logDir
         [void]$started.Add($adminProcess)
-        $runState.admin = $adminProcess.Id
+        $runState.admin = Get-ProcessIdentity -Process $adminProcess
+        $startedIdentities[$adminProcess.Id] = $runState.admin
+        $startedKeys[$adminProcess.Id] = "admin"
         Save-RunState -State $runState -Path $statePath
         if (-not (Wait-ServiceReady -Label "管理页" -Port $AdminPort `
                     -TimeoutSec 60 -Process $adminProcess `
@@ -497,15 +564,14 @@ try {
         Write-Host "正在停止本次启动的服务 ..." -ForegroundColor Cyan
         foreach ($process in $started) {
             try {
-                $process.Refresh()
-                if (-not $process.HasExited) {
-                    Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+                if (Stop-ManagedProcess -Record $startedIdentities[$process.Id]) {
+                    $runState[$startedKeys[$process.Id]] = $null
                     Write-Detail "已停止 $($process.ProcessName) (PID $($process.Id))" "DarkGray"
                 }
             } catch {
                 # 进程已退出或无权限，忽略。
             }
         }
-        Remove-Item -LiteralPath $statePath -Force -ErrorAction SilentlyContinue
+        Save-OrRemove-RunState -State $runState -Path $statePath
     }
 }

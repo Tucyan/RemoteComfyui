@@ -237,6 +237,39 @@ export type PairingDeepLink = {
   deviceName?: string;
 };
 
+export function createPendingPairingGate(): (payload: PairingDeepLink | null) => boolean {
+  let pendingKey: string | null = null;
+  return (payload) => {
+    if (!payload) {
+      pendingKey = null;
+      return false;
+    }
+    const key = JSON.stringify([payload.baseUrl ?? null, payload.code ?? null, payload.deviceName ?? null]);
+    if (key === pendingKey) return false;
+    pendingKey = key;
+    return true;
+  };
+}
+
+export function handlePairingPayload(
+  payload: PairingDeepLink,
+  source: "external" | "scanner",
+  callbacks: {
+    prefill: (payload: PairingDeepLink) => void;
+    pair: (payload: PairingDeepLink) => void;
+    requestConfirmation: (url: string, confirm: () => void) => void;
+  },
+): void {
+  const normalized = { ...payload, ...(payload.baseUrl ? { baseUrl: normalizeGatewayUrl(payload.baseUrl) } : {}) };
+  callbacks.prefill(normalized);
+  if (!normalized.baseUrl || !normalized.code) return;
+  if (source === "scanner") {
+    callbacks.pair(normalized);
+  } else {
+    callbacks.requestConfirmation(normalized.baseUrl, () => callbacks.pair(normalized));
+  }
+}
+
 export function defaultDeviceName(platform: { OS?: string; constants?: Record<string, unknown> }): string {
   if (platform.OS === "android") {
     const brand = typeof platform.constants?.Brand === "string" ? platform.constants.Brand.trim() : "";

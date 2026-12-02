@@ -40,6 +40,8 @@ import {
   formatJobStatus,
   formatVideoDuration,
   normalizeGatewayUrl,
+  handlePairingPayload,
+  createPendingPairingGate,
   parsePairingDeepLink,
   resolvePairingDeviceName,
   remapPictureTokensOnMove,
@@ -60,6 +62,7 @@ import {
   type WorkflowId,
 } from "./src/domain/draft";
 import { DraftStore, serializeReferences, type SavedReference } from "./src/storage/drafts";
+import { applyPairingChange, createPairingMutationRunner } from "./src/domain/pairingMutation";
 import { PairingStore, type PairingDetails } from "./src/storage/pairing";
 import { styles } from "./src/styles";
 
@@ -99,6 +102,11 @@ export default function App() {
 function AppContent() {
   const [pairing, setPairing] = useState<PairingDetails | null | undefined>(undefined);
   const [api, setApi] = useState<RemoteApi | null>(null);
+  const [workspaceGeneration, setWorkspaceGeneration] = useState(0);
+  const [draftSession, setDraftSession] = useState(() => draftStore.session);
+  const [runPairingMutation] = useState(() => createPairingMutationRunner((cause) => {
+    Alert.alert("配对操作失败", errorText(cause));
+  }));
   const [pendingDeepLink, setPendingDeepLink] = useState<DeepLinkPayload | null>(null);
 
   useEffect(() => {
@@ -134,22 +142,26 @@ function AppContent() {
   }
   return (
     <Workspace
+      key={workspaceGeneration}
+      draftSession={draftSession}
       api={api}
       pairing={pairing}
       deepLink={pendingDeepLink}
       onConsumeDeepLink={() => setPendingDeepLink(null)}
-      onReplacePairing={async (details) => {
-        await draftStore.clear();
-        await pairingStore.save(details);
-        setPairing(details);
-        setApi(new RemoteApi(details.baseUrl, details.token));
-      }}
-      onUnpair={async () => {
-        await draftStore.clear();
-        await pairingStore.clear();
-        setPairing(null);
-        setApi(null);
-      }}
+      onReplacePairing={(details) => runPairingMutation(async () => {
+        await applyPairingChange(draftStore, async () => {
+          await pairingStore.save(details);
+          setPairing(details);
+          setApi(new RemoteApi(details.baseUrl, details.token));
+        }, setDraftSession, () => setWorkspaceGeneration((generation) => generation + 1));
+      })}
+      onUnpair={() => runPairingMutation(async () => {
+        await applyPairingChange(draftStore, async () => {
+          await pairingStore.clear();
+          setPairing(null);
+          setApi(null);
+        }, setDraftSession, () => setWorkspaceGeneration((generation) => generation + 1));
+      })}
     />
   );
 }
@@ -174,7 +186,7 @@ function PairScreen({
   const [error, setError] = useState("");
   const insets = useSafeAreaInsets();
   const pairingInFlightRef = useRef(false);
-  const autoPairedKeyRef = useRef<string | null>(null);
+  const pendingPairingGate = useRef(createPendingPairingGate());
 
   const performPair = useCallback(async (rawUrl: string, rawCode: string, rawName: string) => {
     if (pairingInFlightRef.current) return;
@@ -203,36 +215,36 @@ function PairScreen({
     }
   }, [fallbackDeviceName, onPaired]);
 
-  const applyPairingPayload = useCallback((payload: PairingDeepLink, sourceLabel: string) => {
-    const nextUrl = payload.baseUrl ?? "";
-    const nextCode = payload.code ?? "";
+  const applyPairingPayload = useCallback((payload: PairingDeepLink, source: "external" | "scanner") => {
     const nextName = resolvePairingDeviceName([payload.deviceName, deviceName], fallbackDeviceName);
-    if (nextUrl) setBaseUrl(nextUrl);
-    if (nextCode) setCode(nextCode);
-    setDeviceName(nextName);
-    setError("");
-
-    if (nextUrl && nextCode) {
-      setProbeText(`${sourceLabel}成功，已写入地址（${nextUrl}）与设备名（${nextName}），正在自动绑定...`);
-      void performPair(nextUrl, nextCode, nextName);
-      return;
-    }
-    if (nextUrl) {
-      setProbeText(`${sourceLabel}已自动写入 Gateway 地址，请补充 6 位配对码后绑定`);
-      return;
-    }
-    if (nextCode) {
-      setProbeText(`${sourceLabel}已填入配对码，请填写 Gateway 地址后绑定`);
-    }
+    const sourceLabel = source === "external" ? "配对链接" : "扫码";
+    handlePairingPayload(payload, source, {
+      prefill: ({ baseUrl: nextUrl, code: nextCode }) => {
+        if (nextUrl) setBaseUrl(nextUrl);
+        if (nextCode) setCode(nextCode);
+        setDeviceName(nextName);
+        setError("");
+        if (nextUrl && nextCode) {
+          setProbeText(source === "external" ? "请确认配对目标后绑定" : `${sourceLabel}成功，正在自动绑定...`);
+        } else if (nextUrl) {
+          setProbeText(`${sourceLabel}已自动写入 Gateway 地址，请补充 6 位配对码后绑定`);
+        } else if (nextCode) {
+          setProbeText(`${sourceLabel}已填入配对码，请填写 Gateway 地址后绑定`);
+        }
+      },
+      pair: ({ baseUrl: nextUrl, code: nextCode }) => void performPair(nextUrl!, nextCode!, nextName),
+      requestConfirmation: (url, confirm) => Alert.alert(
+        "确认配对",
+        `是否连接并配对到 ${url}？`,
+        [{ text: "取消", style: "cancel" }, { text: "确认配对", onPress: confirm }],
+      ),
+    });
   }, [deviceName, fallbackDeviceName, performPair]);
 
   useEffect(() => {
-    if (!deepLink) return;
+    if (!pendingPairingGate.current(deepLink) || !deepLink) return;
     onConsumeDeepLink();
-    const key = `${deepLink.baseUrl ?? ""}|${deepLink.code ?? ""}|${deepLink.deviceName ?? ""}`;
-    if (autoPairedKeyRef.current === key) return;
-    autoPairedKeyRef.current = key;
-    applyPairingPayload(deepLink, "配对链接");
+    applyPairingPayload(deepLink, "external");
   }, [applyPairingPayload, deepLink, onConsumeDeepLink]);
 
   async function testConnection() {
@@ -334,7 +346,7 @@ function PairScreen({
             return { ok: false, message: "未识别的二维码，请扫描电脑管理页的配对二维码" };
           }
           setScannerOpen(false);
-          applyPairingPayload(parsed, "扫码");
+          applyPairingPayload(parsed, "scanner");
           return { ok: true };
         }}
       />
@@ -345,6 +357,7 @@ function PairScreen({
 function Workspace({
   api,
   pairing,
+  draftSession,
   deepLink,
   onConsumeDeepLink,
   onReplacePairing,
@@ -352,11 +365,13 @@ function Workspace({
 }: {
   api: RemoteApi;
   pairing: PairingDetails;
+  draftSession: number;
   deepLink: DeepLinkPayload | null;
   onConsumeDeepLink: () => void;
   onReplacePairing: (details: PairingDetails) => Promise<void>;
   onUnpair: () => Promise<void>;
 }) {
+  const [initialDraftSession] = useState(draftSession);
   const [tab, setTab] = useState<Tab>("generate");
   const insets = useSafeAreaInsets();
   const libraryCache = useMemo(() => new LibraryCache(), [api]);
@@ -413,7 +428,7 @@ function Workspace({
             "该手机令牌可能已被电脑管理端撤销，或服务数据已更换。是否立即清除当前凭证并重新配对？",
             [
               { text: "稍后", style: "cancel" },
-              { text: "重新配对", style: "destructive", onPress: () => void onUnpair() },
+              { text: "重新配对", style: "destructive", onPress: () => { void onUnpair().catch(() => undefined); } },
             ],
           );
         }
@@ -444,7 +459,7 @@ function Workspace({
 
   useEffect(() => {
     let active = true;
-    draftStore.load(pairing.baseUrl).then((saved) => {
+    draftStore.load(pairing.baseUrl, initialDraftSession).then((saved) => {
       if (!active) return;
       if (saved) {
         if (saved.workflow && WORKFLOW_DESCRIPTORS[saved.workflow]) setWorkflow(saved.workflow);
@@ -463,7 +478,7 @@ function Workspace({
       setDraftsHydrated(true);
     });
     return () => { active = false; };
-  }, [pairing.baseUrl, restoreRef]);
+  }, [pairing.baseUrl, restoreRef, initialDraftSession]);
 
   useEffect(() => {
     if (!draftsHydrated) return;
@@ -481,10 +496,10 @@ function Workspace({
         videoDraft,
         editDraft,
         t2iDraft,
-      });
+      }, draftSession);
     }, 350);
     return () => clearTimeout(timer);
-  }, [draftsHydrated, pairing.baseUrl, workflow, prompts, referencesByWorkflow, videoDraft, editDraft, t2iDraft]);
+  }, [draftsHydrated, pairing.baseUrl, workflow, prompts, referencesByWorkflow, videoDraft, editDraft, t2iDraft, draftSession]);
 
   useEffect(() => {
     if (!deepLink) return;
@@ -1904,7 +1919,7 @@ function SettingsPage({
         </Pressable>
       </View>
       <Pressable
-        onPress={() => Alert.alert("解除配对", "解除后需要重新输入配对码，且本地未提交的草稿将被清空。", [{ text: "取消" }, { text: "解除", style: "destructive", onPress: () => void onUnpair() }])}
+        onPress={() => Alert.alert("解除配对", "解除后需要重新输入配对码，且本地未提交的草稿将被清空。", [{ text: "取消" }, { text: "解除", style: "destructive", onPress: () => { void onUnpair().catch(() => undefined); } }])}
         style={styles.dangerButton}
       >
         <Text style={styles.dangerText}>解除配对</Text>

@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState } from "react";
-import { ActivityIndicator, Linking, Modal, Pressable, StyleSheet, Text, View } from "react-native";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { ActivityIndicator, Alert, AppState, Linking, Modal, Pressable, StyleSheet, Text, View } from "react-native";
 import { CameraView, useCameraPermissions, type BarcodeScanningResult } from "expo-camera";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { createCameraPermissionController } from "./cameraPermissionController";
 
 type ScanResult = { ok: true } | { ok: false; message: string };
 
@@ -12,12 +13,36 @@ type QrScannerModalProps = {
 };
 
 export function QrScannerModal({ visible, onClose, onScanned }: QrScannerModalProps) {
-  const [permission, requestPermission] = useCameraPermissions();
+  const [, requestPermission, getPermission] = useCameraPermissions({ get: false });
+  const [permission, setPermission] = useState<Awaited<ReturnType<typeof getPermission>> | null | undefined>(undefined);
+  const permissionController = useMemo(
+    () => createCameraPermissionController(getPermission, requestPermission, setPermission),
+    [getPermission, requestPermission],
+  );
+  const openingRef = useRef(0);
   const [scanMessage, setScanMessage] = useState("");
   const [processing, setProcessing] = useState(false);
   const scanLockRef = useRef(false);
   const resetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const insets = useSafeAreaInsets();
+
+  useLayoutEffect(() => {
+    if (!visible) {
+      setPermission(undefined);
+      return;
+    }
+    setPermission(undefined);
+    openingRef.current++;
+    void permissionController.open();
+    const subscription = AppState.addEventListener("change", (state) => {
+      if (state === "active") void permissionController.refresh();
+    });
+    return () => {
+      subscription.remove();
+      openingRef.current++;
+      permissionController.close();
+    };
+  }, [visible, permissionController]);
 
   useEffect(() => {
     if (!visible) {
@@ -34,10 +59,7 @@ export function QrScannerModal({ visible, onClose, onScanned }: QrScannerModalPr
     scanLockRef.current = false;
     setScanMessage("");
     setProcessing(false);
-    if (permission && !permission.granted && permission.canAskAgain) {
-      void requestPermission();
-    }
-  }, [visible, permission, requestPermission]);
+  }, [visible]);
 
   useEffect(() => {
     return () => {
@@ -82,10 +104,17 @@ export function QrScannerModal({ visible, onClose, onScanned }: QrScannerModalPr
         </View>
 
         <View style={localStyles.body}>
-          {!permission ? (
+          {!visible || permission === undefined ? (
             <View style={localStyles.centerBox}>
               <ActivityIndicator color="#fff" />
               <Text style={localStyles.hintText}>正在检查相机权限...</Text>
+            </View>
+          ) : permission === null ? (
+            <View style={localStyles.centerBox}>
+              <Text style={localStyles.permissionTitle}>无法检查相机权限</Text>
+              <Pressable onPress={() => void permissionController.refresh()} style={localStyles.actionBtn}>
+                <Text style={localStyles.actionText}>重试</Text>
+              </Pressable>
             </View>
           ) : !permission.granted ? (
             <View style={localStyles.centerBox}>
@@ -94,11 +123,18 @@ export function QrScannerModal({ visible, onClose, onScanned }: QrScannerModalPr
                 用于扫描电脑管理页的配对二维码，自动填入地址、设备名称并完成绑定。
               </Text>
               {permission.canAskAgain ? (
-                <Pressable onPress={() => void requestPermission()} style={localStyles.actionBtn}>
+                <Pressable onPress={() => void permissionController.retry()} style={localStyles.actionBtn}>
                   <Text style={localStyles.actionText}>允许使用相机</Text>
                 </Pressable>
               ) : (
-                <Pressable onPress={() => void Linking.openSettings()} style={localStyles.actionBtn}>
+                <Pressable onPress={() => {
+                  const opening = openingRef.current;
+                  void Linking.openSettings().catch(() => {
+                    if (openingRef.current === opening) {
+                      Alert.alert("无法打开系统设置", "请手动打开系统设置并检查相机权限。");
+                    }
+                  });
+                }} style={localStyles.actionBtn}>
                   <Text style={localStyles.actionText}>前往系统设置开启权限</Text>
                 </Pressable>
               )}

@@ -47,7 +47,12 @@ export function serializeReferences(items: Array<ReferenceItem & { assetId: stri
 }
 
 export class DraftStore {
-  async load(baseUrl: string): Promise<PersistedDrafts | null> {
+  private generation = 0;
+  private pending: Promise<void> = Promise.resolve();
+
+  get session(): number { return this.generation; }
+
+  async load(baseUrl: string, session = this.generation): Promise<PersistedDrafts | null> {
     const path = draftFilePath();
     if (!path) return null;
     try {
@@ -55,7 +60,7 @@ export class DraftStore {
       if (!info.exists) return null;
       const raw = await FileSystem.readAsStringAsync(path);
       const parsed = JSON.parse(raw) as Partial<PersistedDrafts>;
-      if (!parsed || parsed.baseUrl !== baseUrl || !parsed.prompts || !parsed.referencesByWorkflow) {
+      if (session !== this.generation || !parsed || parsed.baseUrl !== baseUrl || !parsed.prompts || !parsed.referencesByWorkflow) {
         return null;
       }
       return parsed as PersistedDrafts;
@@ -64,23 +69,27 @@ export class DraftStore {
     }
   }
 
-  async save(drafts: PersistedDrafts): Promise<void> {
-    const path = draftFilePath();
-    if (!path) return;
-    try {
-      await FileSystem.writeAsStringAsync(path, JSON.stringify(drafts));
-    } catch {
-      // Non-fatal: draft persistence is best-effort.
-    }
+  save(drafts: PersistedDrafts, session = this.generation): Promise<void> {
+    this.pending = this.pending.then(async () => {
+      const path = draftFilePath();
+      if (!path || session !== this.generation) return;
+      try {
+        await FileSystem.writeAsStringAsync(path, JSON.stringify(drafts));
+      } catch {
+        // Non-fatal: draft persistence is best-effort.
+      }
+    });
+    return this.pending;
   }
 
-  async clear(): Promise<void> {
-    const path = draftFilePath();
-    if (!path) return;
-    try {
+  clear(): Promise<void> {
+    this.generation++;
+    const clearing = this.pending.then(async () => {
+      const path = draftFilePath();
+      if (!path) return;
       await FileSystem.deleteAsync(path, { idempotent: true });
-    } catch {
-      // Ignore cleanup errors.
-    }
+    });
+    this.pending = clearing.catch(() => undefined);
+    return clearing;
   }
 }
